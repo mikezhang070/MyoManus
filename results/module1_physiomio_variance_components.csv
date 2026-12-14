@@ -1,0 +1,6 @@
+analysis,component,ss,variance_component,pct_ss,pct_variance,ICC1,N,n_groups,k_harm,detail,F,p
+session_between_within,between_patient,12.073776084641446,0.0672984187743767,72.06624201705398,73.20639424735432,0.7320639424735433,238,48,3.4511594127716965,session-level C_B; between-patient vs within-patient,,
+session_between_within,within_patient,4.67994347490527,0.0246312814468698,27.933757982946023,26.793605752645664,0.7320639424735433,238,48,3.4511594127716965,session-level C_B; within-patient residual,,
+gesture_nested_subject_task,subject,134.1662233151094,,42.68555635236848,42.68555635236848,,3570,48,,sequential_ANOVA_subject_then_task_no_MixedLM,61.740510006585794,0.0
+gesture_nested_subject_task,task,17.95273593529012,,5.711739531082978,5.711739531082978,,3570,15,,sequential_ANOVA_subject_then_task_no_MixedLM,27.734956111968373,0.0
+gesture_nested_subject_task,residual,162.19397182063935,,51.60270411654854,51.60270411654854,,3570,15,,sequential_ANOVA_subject_then_task_no_MixedLM,,

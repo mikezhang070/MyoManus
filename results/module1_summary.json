@@ -1,0 +1,15 @@
+{
+  "physiomio_CB_rho": 0.1213262244620843,
+  "physiomio_CB_ICC": 0.7320639424735433,
+  "physiomio_sessions": 238,
+  "physiomio_rms_rho": 0.5320653773963493,
+  "physiomio_rms_ICC": 0.8794016446746838,
+  "physiomio_rms_CIUR": 4.013102928111183,
+  "physiomio_CB_between_var_pct": 72.06624201705398,
+  "physiomio_N": 48,
+  "figshare_N": 20,
+  "figshare_trials": 599,
+  "figshare_12ch_spatial_LOTO_ID_acc": 0.3739565943238731,
+  "figshare_stat_unit": "subject_level_N10_vs_N10",
+  "physiomio_rho_p_treats_sessions_as_independent": true
+}
