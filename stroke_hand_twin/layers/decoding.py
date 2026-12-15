@@ -12,12 +12,14 @@ import torch
 from stroke_hand_twin.causal_kinematic_decoder import (
     benchmark_cpu_b1_streaming_latency,
     run_blind_no_theta0_sensitivity,
+    run_causal_to_zerophase_target_eval,
     run_loro_7model_benchmark,
     run_loto_ood_subset,
     run_module2_ablation,
     run_offline_filtfilt_sensitivity,
     summarize_loto_ood,
 )
+from stroke_hand_twin.dataset_loader import compute_causal_filter_group_delay
 from stroke_hand_twin.layers.data import load_or_build_cache
 
 
@@ -130,6 +132,17 @@ def run_stage2d_sensitivity(figshare_dir: Path, res_dir: Path, causal_cache_path
     s_bl.to_csv(res_dir / "module2_blind_no_theta0_summary.csv", index=False)
     print("\nSensitivity B — Pure-sEMG Blind Prediction (ZERO test theta_0):")
     print(s_bl.to_string(index=False))
+
+    df_c2z, s_c2z = run_causal_to_zerophase_target_eval(b_cau["raw_data"], b_off["raw_data"], b_cau["meta"], seeds=(42, 123, 2026), device=dev)
+    df_c2z.to_csv(res_dir / "module2_causal_to_zerophase_per_seed.csv", index=False)
+    s_c2z.to_csv(res_dir / "module2_causal_to_zerophase_summary.csv", index=False)
+    print("\nSensitivity C — Causal-EMG to Unshifted Zero-Phase Target & Target Lag:")
+    print(s_c2z.to_string(index=False))
+
+    gd_df = compute_causal_filter_group_delay()
+    gd_df.to_csv(res_dir / "module2_filter_group_delay.csv", index=False)
+    print("\nCausal 4th-Order 6 Hz Butterworth Group Delay (ms):")
+    print(gd_df.to_string(index=False))
 
     lat_df = benchmark_cpu_b1_streaming_latency()
     lat_df.to_csv(res_dir / "module2_cpu_b1_latency.csv", index=False)

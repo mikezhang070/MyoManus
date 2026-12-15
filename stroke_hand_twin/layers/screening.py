@@ -29,6 +29,14 @@ def run_stage1(figshare_dir: Path, physiomio_dir: Path, res_dir: Path, causal_ca
     load_or_build_cache(figshare_dir, offline_cache_path, causal_emg=False)
     all_raw, all_meta = bundle["raw_data"], bundle["meta"]
 
+    counts_by_group: dict[str, int] = {}
+    for sid, trs in all_raw.items():
+        grp = str(all_meta[sid]["group"])
+        counts_by_group[grp] = counts_by_group.get(grp, 0) + len(trs)
+    m1_path = res_dir / "module1_summary.json"
+    m1_meta["figshare_trial_counts_by_group"] = counts_by_group
+    m1_path.write_text(json.dumps(m1_meta, indent=2), encoding="utf-8")
+
     raw_rows = []
     for sid in sorted(all_raw.keys()):
         tr_raw = [t for t in all_raw[sid] if t["rep_idx"] <= 3]

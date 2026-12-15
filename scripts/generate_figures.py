@@ -93,14 +93,14 @@ PROTO_ORDER = [
 PROTO_NAME = {
     "P1_CPM": "Passive CPM", "P2_Fixed_EMG": "Fixed EMG", "P3_Standard_AAN": "Standard AAN",
     "P3_SafeSpeed_AAN": "Slow-speed AAN", "Abl3_wo_MicroRest": "w/o Micro-rest",
-    "Abl1_wo_TraitDecouple": "w/o Trait dec.", "Abl2_wo_4D_TwinCalib": "w/o 4D calib.",
-    "Abl2_MatchedSpeed": "Speed-matched uncal.", "P4_FS_AAN_Twin": "MyoManus FS-AAN",
+    "Abl1_wo_TraitDecouple": "Trait-corrupted obs.", "Abl2_wo_4D_TwinCalib": "w/o 4D calib.",
+    "Abl2_MatchedSpeed": "FS-AAN (fixed Pff/vth)", "P4_FS_AAN_Twin": "MyoManus FS-AAN",
 }
 PROTO_TICK = {
     "P1_CPM": "Passive\nCPM", "P2_Fixed_EMG": "Fixed\nEMG", "P3_Standard_AAN": "Std.\nAAN",
     "P3_SafeSpeed_AAN": "Slow\nAAN", "Abl3_wo_MicroRest": "w/o\nRest",
-    "Abl1_wo_TraitDecouple": "w/o\nTrait", "Abl2_wo_4D_TwinCalib": "w/o\n4D",
-    "Abl2_MatchedSpeed": "Matched\nuncal.", "P4_FS_AAN_Twin": "FS-\nAAN",
+    "Abl1_wo_TraitDecouple": "Trait\ncorrupt", "Abl2_wo_4D_TwinCalib": "w/o\n4D",
+    "Abl2_MatchedSpeed": "Fixed\nPff/vth", "P4_FS_AAN_Twin": "FS-\nAAN",
 }
 PROTO_COL = {
     "P1_CPM": C["gray"], "P2_Fixed_EMG": C["gray_d"], "P3_Standard_AAN": C["gold"],
@@ -584,13 +584,13 @@ def plot_fig8_telemetry(res_dir: Path, fig_dir: Path) -> None:
 
     ax = axes[2]
     ax.plot(t, sl, color=C["k"], lw=1.1, label=r"True slacking $S$")
-    ax.plot(t, slh, color=C["prop"], lw=1.0, ls="--", label=rf"Observer $\hat{{S}}$ (RMSE = {o['slk_rmse']:.3f})")
+    ax.plot(t, slh, color=C["prop"], lw=1.0, ls="--", label=rf"Load-share monitor $\hat{{S}}$")
     ax.axhline(0.15, color=C["gray_d"], ls=":", lw=0.8, label="Slow shed (0.15)")
     ax.axhline(0.35, color=C["gray"], ls="--", lw=0.7, label="Fast shed (0.35)")
     sl_top = max(0.52, float(max(sl.max(), slh.max())) * 1.38)
-    ax.set_ylabel(r"Slacking $S$"); ax.set_ylim(-0.03, sl_top); ax.set_yticks([0, 0.15, 0.35])
+    ax.set_ylabel(r"Slacking / share"); ax.set_ylim(-0.03, sl_top); ax.set_yticks([0, 0.15, 0.35])
     _legend(ax, loc="upper right", ncol=3)
-    sublabel(ax, "(c) Motor slacking", where="above")
+    sublabel(ax, "(c) Over-assistance load-share monitor vs. true slacking", where="above")
 
     ax = axes[3]
     ax.plot(t, sp, color=C["orange"], lw=1.0, label=r"Reflex torque $\tau_{\rm spast}$")
@@ -636,8 +636,8 @@ MODEL_TICK = {
 }
 PROTO_CODE = {
     "P1_CPM": "CPM", "P2_Fixed_EMG": "Fixed EMG", "P3_Standard_AAN": "Std. AAN", "P3_SafeSpeed_AAN": "Slow AAN",
-    "Abl3_wo_MicroRest": "w/o Rest", "Abl1_wo_TraitDecouple": "w/o Dec.", "Abl2_wo_4D_TwinCalib": "w/o 4D",
-    "Abl2_MatchedSpeed": "Matched uncal.", "P4_FS_AAN_Twin": "FS-AAN",
+    "Abl3_wo_MicroRest": "w/o Rest", "Abl1_wo_TraitDecouple": "Trait corr.", "Abl2_wo_4D_TwinCalib": "w/o 4D",
+    "Abl2_MatchedSpeed": "Fixed Pff/vth", "P4_FS_AAN_Twin": "FS-AAN",
 }
 
 
@@ -698,11 +698,11 @@ def plot_fig3_benchmark(res_dir: Path, fig_dir: Path) -> None:
     _legend(ax, handles=[Line2D([0], [0], marker="o", ls="none", markerfacecolor=C["gray"], markeredgecolor="white", ms=4, label=f"Stroke (N = {n_st})"),
                          Line2D([0], [0], marker="^", ls="none", markerfacecolor=C["gray"], markeredgecolor="white", ms=4, label=f"Healthy (N = {n_he})")],
             loc="upper right", bbox_to_anchor=(1.0, 0.83), fontsize=FS_LEG - 0.5)
-    sublabel(ax, f"(a) LORO (causal IIR): RMSE (N = {len(wide)})")
+    sublabel(ax, f"(a) Fixed hold-out (causal IIR): RMSE (N = {len(wide)})")
     ax = fig.add_subplot(gs[0, 1])
     _rain_panel(ax, [wide["vel_r"][m].to_numpy() for m in MODEL_ORDER], cols, ticks, p_r, r"Velocity correlation $r$",
                 markers=[mk] * 7, seed=12)
-    sublabel(ax, "(b) LORO (causal IIR): velocity correlation, pooled Holm")
+    sublabel(ax, "(b) Fixed hold-out (causal IIR): velocity r, pooled Holm")
     strat_path = res_dir / "module2_loro_stratified.csv"
     if strat_path.is_file():
         strat = pd.read_csv(strat_path)
@@ -725,8 +725,12 @@ def plot_fig3_benchmark(res_dir: Path, fig_dir: Path) -> None:
     sublabel(ax, "(d) LOTO (causal IIR): velocity correlation")
 
     # Ablation: paired change versus the full model (two-sided Holm)
-    order = ["Abl_wo_PhysicsCore_TCN", "Abl_wo_VelocityLoss", "Abl_wo_BuchananAct", "Abl_wo_PhysicsFeats"]
-    names = ["w/o\nphys. ODE", "w/o\nvel. loss", "w/o\nBuchanan", "w/o\nphys. feat."]
+    if "Abl_wo_PhysicsResidual_KeepFeats" in abl_sum.index:
+        order = ["Abl_wo_PhysicsCore_TCN", "Abl_wo_PhysicsResidual_KeepFeats", "Abl_wo_VelocityLoss", "Abl_wo_BuchananAct", "Abl_wo_PhysicsFeats"]
+        names = ["w/o phys.\n(= TCN)", "w/o ODE\nres. only", "w/o\nvel. loss", "w/o\nBuchanan", "w/o phys.\nfeat."]
+    else:
+        order = ["Abl_wo_PhysicsCore_TCN", "Abl_wo_VelocityLoss", "Abl_wo_BuchananAct", "Abl_wo_PhysicsFeats"]
+        names = ["w/o phys.\n(= TCN)", "w/o\nvel. loss", "w/o\nBuchanan", "w/o phys.\nfeat."]
     sm = abl.groupby(["subject", "variant"])[["rmse_deg", "vel_r"]].mean().unstack()
     for j, (met, lab, pcol) in enumerate([("rmse_deg", r"$\Delta$RMSE (deg), variant $-$ full", "holm_p_rmse"),
                                           ("vel_r", r"$\Delta r$, variant $-$ full", "holm_p_vel_r")]):
@@ -734,7 +738,7 @@ def plot_fig3_benchmark(res_dir: Path, fig_dir: Path) -> None:
         d = [(sm[met][v] - sm[met]["Full_Hybrid_PINN_NMS"]).to_numpy() for v in order]
         ps = [float(abl_sum.loc[v, pcol]) for v in order]
         ax.axhline(0, color=C["prop"], ls="--", lw=0.8, zorder=2)
-        _rain_panel(ax, d, [C["gray_d"]] * 4, names, ps, lab, seed=5 + j, ref=False, highlight_last=False)
+        _rain_panel(ax, d, [C["gray_d"]] * len(order), names, ps, lab, seed=5 + j, ref=False, highlight_last=False)
         sublabel(ax, f"({'ef'[j]}) Ablation: change in {'RMSE' if j == 0 else 'velocity correlation'} (N = {len(sm)})")
 
     _save(fig, fig_dir, "Fig3_Decoder_Benchmark")
@@ -1131,9 +1135,9 @@ def plot_figS3_weight_sensitivity(res_dir: Path, fig_dir: Path) -> None:
     mean_fmt = f"{mg.mean():+.2f}" if abs(mg.mean()) < 1.0 else f"{mg.mean():+.1f}"
     ax.axvline(mg.mean(), color=C["k"], ls="--", lw=0.8, zorder=5, label=f"Mean ({mean_fmt})")
     note_line = (
-        "Near-parity vs. speed-matched uncal."
+        "Near-parity vs. fixed Pff/vth"
         if abs(mg.mean()) < 0.25
-        else ("Speed-matched uncal. leads every draw" if meta["P4_rank1_win_rate_pct"] == 0 and mg.mean() < 0 else "Margin is FS-AAN minus best other")
+        else ("Fixed Pff/vth leads every draw" if meta["P4_rank1_win_rate_pct"] == 0 and mg.mean() < 0 else "Margin is FS-AAN minus best other")
     )
     ax.text(0.04, 0.96,
             f"FS-AAN ranked #1: {n_win}/{n} ({meta['P4_rank1_win_rate_pct']:.1f}%)\n"
@@ -1203,7 +1207,7 @@ def plot_figS5_single_factor_decomp(res_dir: Path, fig_dir: Path) -> None:
     subj = df.groupby(["protocol", "subject"], as_index=False)[["TI", "sparc"]].mean()
 
     proto_order = ["Abl2_wo_4D_TwinCalib", "Abl2_MatchedSpeed", "Abl2_OnlyPopPff", "Abl2_OnlyPopVth", "P4_FS_AAN_Twin"]
-    proto_lbl = ["w/o 4D\ncalib.", "Speed-matched\nuncal.", r"Pop. $P_{\rm ff}$" + "\n(62 kPa)", r"Pop. $v_{\rm th}$" + "\n(28°/s)", "MyoManus\nFS-AAN"]
+    proto_lbl = ["w/o 4D\ncalib.", "Fixed\nPff/vth", r"Pop. $P_{\rm ff}$" + "\n(62 kPa)", r"Pop. $v_{\rm th}$" + "\n(28°/s)", "MyoManus\nFS-AAN"]
     proto_col = [C["blue"], C["cyan"], C["purple"], C["orange"], C["prop"]]
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(W_FULL, 2.95), gridspec_kw={"wspace": 0.27})
@@ -1229,7 +1233,7 @@ def plot_figS5_single_factor_decomp(res_dir: Path, fig_dir: Path) -> None:
     xs = np.arange(len(subjects))
     for p, col, mk, lab in (
         ("P4_FS_AAN_Twin", C["prop"], "o", "MyoManus FS-AAN (−2.42)"),
-        ("Abl2_MatchedSpeed", C["cyan"], "s", "Speed-matched uncal. (−2.65)"),
+        ("Abl2_MatchedSpeed", C["cyan"], "s", "Fixed Pff/vth (−2.65)"),
         ("Abl2_OnlyPopPff", C["purple"], "^", r"Pop. $P_{\rm ff}$ = 62 kPa (−2.69)"),
     ):
         s_map = subj[subj["protocol"] == p].set_index("subject")["sparc"]
@@ -1243,6 +1247,81 @@ def plot_figS5_single_factor_decomp(res_dir: Path, fig_dir: Path) -> None:
     _legend(ax2, loc="lower right", fontsize=FS_LEG - 0.6)
     sublabel(ax2, "(b) Velocity smoothness across ST01–ST10 (10/10 smoother)")
     _save(fig, fig_dir, "FigS5_Single_Factor_Decomp", width_mm=PRINT_WIDTH_IN * 25.4)
+
+
+def plot_figS6_decoder_and_dose(res_dir: Path, fig_dir: Path) -> None:
+    dil_p = res_dir / "module3_decoder_in_loop_runs.csv"
+    dose_p = res_dir / "module3_dose_matched_runs.csv"
+    if not dil_p.is_file() or not dose_p.is_file():
+        return
+    apply_bspc_print_style()
+    dil = pd.read_csv(dil_p).groupby(["subject", "condition"], as_index=False).mean(numeric_only=True)
+    dose = pd.read_csv(dose_p).groupby(["subject", "condition"], as_index=False).mean(numeric_only=True)
+
+    fig, axes = plt.subplots(2, 2, figsize=(W_FULL, 5.2), gridspec_kw={"hspace": 0.56, "wspace": 0.30})
+    dil_order = [
+        ("Ideal_Feedback", "Ideal\ntruth", C["blue"]),
+        ("Decoder_InLoop_LORO", "Hold-out\nraw dec.", C["cyan"]),
+        ("Decoder_InLoop_LORO_PIGuard", "Hold-out\n+ PI guard", C["prop"]),
+        ("Decoder_InLoop_LOTO_OOD", "LOTO OOD\nraw dec.", C["orange"]),
+        ("Decoder_InLoop_LOTO_OOD_PIGuard", "LOTO OOD\n+ PI guard", C["purple"]),
+    ]
+    xd = np.arange(len(dil_order))
+    ti_m = [dil[dil["condition"] == c]["TI"].mean() for c, _, _ in dil_order]
+    ti_s = [dil[dil["condition"] == c]["TI"].std(ddof=1) for c, _, _ in dil_order]
+    ax = axes[0, 0]
+    ax.bar(xd, ti_m, width=0.56, color=[col for _, _, col in dil_order], edgecolor=C["k"], lw=0.55, alpha=0.86,
+           yerr=ti_s, error_kw={"lw": 0.65, "ecolor": C["k"], "capsize": 2.2}, zorder=3)
+    for i, m_v in enumerate(ti_m):
+        ax.text(i, m_v + ti_s[i] + 1.2, f"{m_v:.1f}", ha="center", va="bottom", fontsize=FS - 0.6)
+    ax.set_xticks(xd); ax.set_xticklabels([l for _, l, _ in dil_order], fontsize=FS_TICK - 0.4)
+    ax.set_ylim(0, max(ti_m) + max(ti_s) + 12); ax.set_ylabel("Therapeutic Index (TI)")
+    sublabel(ax, "(a) Module 2 -> 3 decoder-in-the-loop: TI")
+
+    ax = axes[0, 1]
+    sp_m = [dil[dil["condition"] == c]["peak_spast_Nm"].mean() for c, _, _ in dil_order]
+    mf_m = [dil[dil["condition"] == c]["peak_fatigue"].mean() for c, _, _ in dil_order]
+    w = 0.35
+    ax.bar(xd - w / 2, sp_m, width=w, color=C["orange"], edgecolor=C["k"], lw=0.5, alpha=0.88, label=r"Peak $\tau_{\rm spast}$ (N·m)", zorder=3)
+    ax.bar(xd + w / 2, mf_m, width=w, color=C["blue"], edgecolor=C["k"], lw=0.5, alpha=0.88, label=r"Peak $M_{\rm F}$", zorder=3)
+    ax.axhline(0.14, color=C["orange"], ls="--", lw=0.75, label="0.14 N·m target")
+    ax.axhline(0.36, color=C["blue"], ls=":", lw=0.85, label="0.36 target")
+    ax.set_xticks(xd); ax.set_xticklabels([l for _, l, _ in dil_order], fontsize=FS_TICK - 0.4)
+    ax.set_ylim(0, max(max(sp_m), max(mf_m)) * 1.42); ax.set_ylabel("Surrogate safety metric")
+    _legend(ax, loc="upper left", ncol=2, fontsize=FS_LEG - 1.0)
+    sublabel(ax, "(b) Decoder-in-the-loop: reflex & fatigue")
+
+    dose_order = [
+        ("Abl3_wo_MicroRest_14Act", "w/o Rest\n(14 act.)", C["purple"]),
+        ("P4_FS_AAN_FixedTime_14Tot", "FS-AAN\n(8 act.)", C["cyan"]),
+        ("P4_FS_AAN_DoseMatched_14Act", "FS-AAN\n(14 act.)", C["prop"]),
+        ("Abl2_MatchedSpeed_DoseMatched_14Act", "Fixed Pff/vth\n(14 act.)", C["green"]),
+    ]
+    xs = np.arange(len(dose_order))
+    ax = axes[1, 0]
+    mf_dm = [dose[dose["condition"] == c]["peak_fatigue"].mean() for c, _, _ in dose_order]
+    mf_ds = [dose[dose["condition"] == c]["peak_fatigue"].std(ddof=1) for c, _, _ in dose_order]
+    ax.bar(xs, mf_dm, width=0.54, color=[col for _, _, col in dose_order], edgecolor=C["k"], lw=0.55, alpha=0.86,
+           yerr=mf_ds, error_kw={"lw": 0.65, "ecolor": C["k"], "capsize": 2.2}, zorder=3)
+    ax.axhline(0.36, color=C["prop"], ls="--", lw=0.8, label="0.36 target")
+    for i, v in enumerate(mf_dm):
+        ax.text(i, v + mf_ds[i] + 0.02, f"{v:.3f}", ha="center", va="bottom", fontsize=FS - 0.6)
+    ax.set_xticks(xs); ax.set_xticklabels([l for _, l, _ in dose_order], fontsize=FS_TICK - 0.3)
+    ax.set_ylim(0, max(mf_dm) + max(mf_ds) + 0.14); ax.set_ylabel(r"Peak fatigue $M_{\rm F}$")
+    _legend(ax, loc="upper right", fontsize=FS_LEG - 0.8)
+    sublabel(ax, "(c) Dose-matched (14 active cycles): peak fatigue")
+
+    ax = axes[1, 1]
+    wk_m = [dose[dose["condition"] == c]["active_effort"].mean() for c, _, _ in dose_order]
+    wk_s = [dose[dose["condition"] == c]["active_effort"].std(ddof=1) for c, _, _ in dose_order]
+    ax.bar(xs, wk_m, width=0.54, color=[col for _, _, col in dose_order], edgecolor=C["k"], lw=0.55, alpha=0.86,
+           yerr=wk_s, error_kw={"lw": 0.65, "ecolor": C["k"], "capsize": 2.2}, zorder=3)
+    for i, v in enumerate(wk_m):
+        ax.text(i, v + wk_s[i] + 0.15, f"{v:.2f}", ha="center", va="bottom", fontsize=FS - 0.6)
+    ax.set_xticks(xs); ax.set_xticklabels([l for _, l, _ in dose_order], fontsize=FS_TICK - 0.3)
+    ax.set_ylim(0, max(wk_m) + max(wk_s) + 1.2); ax.set_ylabel("Total active work (J)")
+    sublabel(ax, "(d) Dose-matched: total active mechanical work")
+    _save(fig, fig_dir, "FigS6_Decoder_InLoop_and_DoseMatched", width_mm=PRINT_WIDTH_IN * 25.4)
 
 
 # >>> FIG12 NEW
@@ -1781,7 +1860,7 @@ FIGURES = {
     "2": plot_fig2_observability, "3": plot_fig3_benchmark, "4": plot_fig4_tracking, "5": plot_fig5_biomarkers,
     "6": plot_fig6_phenotype, "7": plot_fig7_trial_outcomes, "8": plot_fig8_telemetry, "9": plot_fig9_parameter_maps,
     "10": plot_fig10_robustness, "S1": plot_figS1_tradeoff, "S2": plot_figS2_safety_plane, "S3": plot_figS3_weight_sensitivity,
-    "S4": plot_figS4_loto_task_shift, "S5": plot_figS5_single_factor_decomp,
+    "S4": plot_figS4_loto_task_shift, "S5": plot_figS5_single_factor_decomp, "S6": plot_figS6_decoder_and_dose,
 }
 
 

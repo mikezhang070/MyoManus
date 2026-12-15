@@ -555,6 +555,7 @@ MODEL_SPECS: Dict[str, Dict] = {
 ABLATION_SPECS: Dict[str, Dict] = {
     "Full_Hybrid_PINN_NMS": {"arch": "tcn", "hybrid": True, "phys_feats": True, "buchanan": True, "w_vel": 2.0},
     "Abl_wo_PhysicsCore_TCN": {"arch": "tcn", "hybrid": False, "phys_feats": False, "buchanan": True, "w_vel": 2.0},
+    "Abl_wo_PhysicsResidual_KeepFeats": {"arch": "tcn", "hybrid": False, "phys_feats": True, "buchanan": True, "w_vel": 2.0},
     "Abl_wo_VelocityLoss": {"arch": "tcn", "hybrid": True, "phys_feats": True, "buchanan": True, "w_vel": 0.0},
     "Abl_wo_BuchananAct": {"arch": "tcn", "hybrid": True, "phys_feats": True, "buchanan": False, "w_vel": 2.0},
     "Abl_wo_PhysicsFeats": {"arch": "tcn", "hybrid": True, "phys_feats": False, "buchanan": True, "w_vel": 2.0},
@@ -837,6 +838,18 @@ def cpu_runtime_identity() -> Dict[str, object]:
                 name = named
         except (OSError, subprocess.SubprocessError):
             name = os.environ.get("PROCESSOR_IDENTIFIER", name)
+    else:
+        try:
+            cpuinfo = Path("/proc/cpuinfo")
+            if cpuinfo.is_file():
+                for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.lower().startswith("model name"):
+                        named = line.split(":", 1)[1].strip()
+                        if named:
+                            name = named
+                            break
+        except OSError:
+            pass
     return {
         "cpu_name": name,
         "cpu_logical_cores": int(os.cpu_count() or 0),
@@ -1038,6 +1051,78 @@ def run_causal_sosfilt_verification(
         eval_models=["Pure_Physics_ODE", "Ridge_EMG", "Causal_LSTM", "Causal_GRU", "Causal_Transformer", "Causal_TCN", "Hybrid_PINN_NMS"],
         seeds=seeds, device=device, use_init_theta=True,
     )
+
+
+def run_causal_to_zerophase_target_eval(
+    causal_raw_data: Dict[str, List[Dict]],
+    offline_raw_data: Dict[str, List[Dict]],
+    all_meta: Dict[str, Dict],
+    seeds: Sequence[int] = (42, 123, 2026),
+    device: torch.device | None = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Audit causal-EMG to unshifted zero-phase target tracking plus direct target filter lag."""
+    combined_raw: Dict[str, List[Dict]] = {}
+    sig_rmses, opt_lags_ms = [], []
+    for sid in sorted(causal_raw_data.keys()):
+        if all_meta[sid]["group"] not in ("Healthy", "Stroke_Paretic"):
+            continue
+        off_map = {(int(t["task_idx"]), int(t["rep_idx"])): t for t in offline_raw_data.get(sid, [])}
+        comb_trs = []
+        for tc in causal_raw_data[sid]:
+            key = (int(tc["task_idx"]), int(tc["rep_idx"]))
+            to = off_map.get(key)
+            if to is None:
+                continue
+            L = min(len(tc["u12_raw"]), len(to["theta"]))
+            if L < 15:
+                continue
+            th_c = np.asarray(tc["theta"][:L], dtype=float)
+            th_o = np.asarray(to["theta"][:L], dtype=float)
+            sig_rmses.append(float(np.sqrt(np.mean((th_c - th_o) ** 2))))
+            vc = np.diff(th_c); vo = np.diff(th_o)
+            vc = vc - vc.mean(); vo = vo - vo.mean()
+            denom = float(np.linalg.norm(vc) * np.linalg.norm(vo)) + 1e-12
+            best_lag, best_cc = 0, -1e9
+            for lag in range(-8, 9):  # positive lag = causal signal delayed behind zero-phase signal
+                if lag >= 0:
+                    a, b = vc[lag:], vo[:len(vo) - lag]
+                else:
+                    a, b = vc[:len(vc) + lag], vo[-lag:]
+                if len(a) < 8:
+                    continue
+                cc = float(np.dot(a, b) / denom)
+                if cc > best_cc:
+                    best_cc = cc
+                    best_lag = lag
+            opt_lags_ms.append(float(best_lag * 40.0))
+            comb_trs.append({
+                **tc,
+                "u12_raw": tc["u12_raw"][:L].copy(),
+                "theta": to["theta"][:L].copy(),
+            })
+        if comb_trs:
+            combined_raw[sid] = comb_trs
+
+    per_seed_df, summ_df = _run_subset_loro(
+        combined_raw, all_meta,
+        eval_models=["Causal_TCN", "Hybrid_PINN_NMS"],
+        seeds=seeds, device=device, use_init_theta=True,
+    )
+    summ_df["empirical_lag_ms"] = np.nan
+    sig_row = pd.DataFrame([{
+        "model": "Target_Causal_vs_ZeroPhase_Signal",
+        "overall_rmse_deg": float(np.mean(sig_rmses)) if sig_rmses else np.nan,
+        "stroke_rmse_deg": np.nan,
+        "healthy_rmse_deg": np.nan,
+        "vel_r": np.nan,
+        "q90_err_deg": np.nan,
+        "cov90_pct": np.nan,
+        "holm_p_rmse_2s": np.nan,
+        "wilcoxon_p_vel_r_2s": np.nan,
+        "holm_p_vel_r_2s": np.nan,
+        "empirical_lag_ms": float(np.mean(opt_lags_ms)) if opt_lags_ms else np.nan,
+    }])
+    return per_seed_df, pd.concat([summ_df, sig_row], ignore_index=True)
 
 
 def summarize_loto_ood(loto_df: pd.DataFrame) -> pd.DataFrame:

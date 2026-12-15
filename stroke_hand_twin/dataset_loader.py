@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
+import pandas as pd
 import scipy.io as sio
-from scipy.signal import butter, filtfilt, resample_poly, sosfilt
+from scipy.signal import butter, filtfilt, group_delay, resample_poly, sosfilt
 
 ANGLE_NAMES = [
     "ScapFlx", "ScapLatBend", "ScapRot", "ShoulderFlx", "ShoulderAdd", "ShoulderRot",
@@ -136,6 +137,26 @@ def emg_envelope_25hz(
             continue
         env[c] = np.maximum(filtfilt(b_lp, a_lp, np.abs(filtfilt(b_bp, a_bp, sig))), 0.0)
     return np.maximum(resample_poly(env, up=1, down=factor, axis=1), 0.0)
+
+
+def compute_causal_filter_group_delay(
+    freqs_hz: Tuple[float, ...] = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0),
+    fs_emg: float = 1000.0,
+    fs_kin: float = 125.0,
+) -> pd.DataFrame:
+    """Compute exact group delay (ms) of the 4th-order 6 Hz causal Butterworth IIR low-pass filters."""
+    b_e, a_e = butter(4, 6.0 / (0.5 * fs_emg), btype="low")
+    b_k, a_k = butter(4, 6.0 / (0.5 * fs_kin), btype="low")
+    rows = []
+    for f in freqs_hz:
+        _, gd_e = group_delay((b_e, a_e), w=[float(f)], fs=fs_emg)
+        _, gd_k = group_delay((b_k, a_k), w=[float(f)], fs=fs_kin)
+        rows.append({
+            "freq_hz": float(f),
+            "emg_6hz_lp_group_delay_ms": float(gd_e[0] / fs_emg * 1000.0),
+            "kin_6hz_lp_group_delay_ms": float(gd_k[0] / fs_kin * 1000.0),
+        })
+    return pd.DataFrame(rows)
 
 
 def buchanan_activation(

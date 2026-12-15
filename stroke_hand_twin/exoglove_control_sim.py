@@ -162,6 +162,9 @@ def simulate_clinical_session(
     custom_speed_dps: float | None = None,
     custom_pressure_kpa: float | None = None,
     return_trace: bool = False,
+    target_active_cycles: int | None = None,
+    max_cycles: int = 32,
+    decoder_feedback: Dict | None = None,
 ) -> Dict:
     """Sub-stepped coupled patient-soft-exoglove closed-loop in-silico simulator."""
     c_p = controller_profile
@@ -246,7 +249,8 @@ def simulate_clinical_session(
     tau_pass_full_p = K_pass_p * rom_rad
     tau_coact_nom_p = beta_p * 0.55 * tau_ext_max_p
 
-    N = int(round(n_cycles * T_cycle / dt))
+    sim_cycles = int(max_cycles) if target_active_cycles is not None else int(n_cycles)
+    N = int(round(sim_cycles * T_cycle / dt))
     t_arr = np.arange(N) * dt
 
     th_deg = np.zeros(N); th_deg[0] = th_rest_deg
@@ -262,16 +266,45 @@ def simulate_clinical_session(
     obs_MF, obs_slack = 0.0, 0.0
     rng = np.random.default_rng(2026 + seed * 31 + sub_hash)
 
-    is_rest_cycle = [False] * n_cycles
+    use_dec_fb = decoder_feedback is not None
+    if use_dec_fb:
+        fb_rmse = float(decoder_feedback.get("rmse_deg", 0.0))
+        fb_rho = float(decoder_feedback.get("ar_rho", 0.85))
+        fb_pi_hw = float(decoder_feedback.get("pi_halfwidth_deg", 0.0))
+        fb_pi_guard = bool(decoder_feedback.get("pi_guard", False))
+        rng_dec = np.random.default_rng(9001 + seed * 131 + sub_hash * 19)
+        dec_err = 0.0
+        th_hat = th_rest_deg
+        th_hat_prev = th_rest_deg
+        vel_hat = 0.0
+        if fb_pi_guard and fb_pi_hw > 0.0:
+            pi_gain_scale = float(np.clip(1.0 - 0.02 * max(0.0, fb_pi_hw - 6.0), 0.75, 1.0))
+            pi_vel_scale = float(np.clip(1.0 - 0.015 * max(0.0, fb_pi_hw - 6.0), 0.85, 1.0))
+        else:
+            pi_gain_scale, pi_vel_scale = 1.0, 1.0
+    else:
+        pi_gain_scale, pi_vel_scale = 1.0, 1.0
+
+    is_rest_cycle = [False] * sim_cycles
     n_micro_rests = 0
+    active_cycles_done = 0
+    executed_cycles = 0
+    k_end = N
     prev_cyc = -1
 
     for k in range(1, N):
         t = t_arr[k]
-        cyc = min(n_cycles - 1, int(t // T_cycle))
+        cyc = min(sim_cycles - 1, int(t // T_cycle))
         t_in = t - cyc * T_cycle
 
         if cyc != prev_cyc:
+            if prev_cyc >= 0:
+                executed_cycles += 1
+                if not is_rest_cycle[prev_cyc]:
+                    active_cycles_done += 1
+                    if target_active_cycles is not None and active_cycles_done >= int(target_active_cycles):
+                        k_end = k
+                        break
             prev_cyc = cyc
             err_int = 0.0
             if custom_pressure_kpa is None:
@@ -298,6 +331,19 @@ def simulate_clinical_session(
             th_ref = th_rest_deg
 
         err_deg = th_deg[k - 1] - th_ref
+        if use_dec_fb:
+            if k % 2 == 1:  # 25 Hz causal decoder update (40 ms zero-order hold)
+                dec_err = fb_rho * dec_err + float(np.sqrt(max(0.0, 1.0 - fb_rho ** 2))) * fb_rmse * float(rng_dec.normal())
+                dec_err = float(np.clip(dec_err, -2.5 * fb_rmse, 2.5 * fb_rmse))
+                th_hat = float(np.clip(th_deg[k - 1] + dec_err, 0.0, 85.0))
+                vel_hat_raw = (th_hat - th_hat_prev) / (2.0 * dt)
+                vel_hat = 0.5 * vel_hat + 0.5 * vel_hat_raw
+                th_hat_prev = th_hat
+            err_ctrl = th_hat - th_ref
+            open_spd_ctrl = max(0.0, -vel_hat)
+        else:
+            err_ctrl = err_deg
+            open_spd_ctrl = max(0.0, -vel_dps[k - 1])
 
         glove_share = glove_torque_nm(P_kpa[k - 1]) / (tau_pass_full_p + tau_coact_nom_p + 0.08)
         if (in_ext or in_hold) and glove_share > 0.78:
@@ -366,12 +412,11 @@ def simulate_clinical_session(
                     aan_gain = min(1.24, aan_gain + 0.15 * dt)
                 else:
                     aan_gain = aan_gain + 0.08 * (1.0 - aan_gain) * dt
-                err_int = float(np.clip(err_int + max(0.0, err_deg) * dt, 0.0, 35.0))
+                err_int = float(np.clip(err_int + max(0.0, err_ctrl) * dt, 0.0, 35.0))
                 s_ff = min_jerk_profile(min(t_in / T_ext, 1.0)) if in_ext else 1.0
                 p_ff = P_ff_patient * s_ff * aan_gain
-                p_fb = (1.85 * max(0.0, err_deg) + 1.15 * err_int) * aan_gain
-                open_spd = max(0.0, -vel_dps[k - 1])
-                vel_brake = 2.8 * max(0.0, open_spd - 0.85 * v_ctrl_th)
+                p_fb = (1.85 * max(0.0, err_ctrl) + 1.15 * err_int) * aan_gain * pi_gain_scale
+                vel_brake = 2.8 * max(0.0, open_spd_ctrl - 0.85 * pi_vel_scale * v_ctrl_th)
                 cap_p = 132.0 if init_p_floor is not None else 96.0
                 p_nom = float(np.clip(p_ff + p_fb - vel_brake, 0.0, cap_p))
                 # The velocity brake is shared by every protocol, including Abl4.
@@ -447,10 +492,25 @@ def simulate_clinical_session(
         tau_ext_active_arr[k] = tau_ext_active_step
         slack_state_arr[k] = slack_index
 
+    if k_end == N and prev_cyc >= 0:
+        executed_cycles += 1
+        if not is_rest_cycle[prev_cyc]:
+            active_cycles_done += 1
+    used_cycles = executed_cycles if executed_cycles > 0 else sim_cycles
+
+    t_arr = t_arr[:k_end]; th_deg = th_deg[:k_end]; vel_dps = vel_dps[:k_end]
+    P_kpa = P_kpa[:k_end]; P_cmd_arr = P_cmd_arr[:k_end]
+    u_vol_arr = u_vol_arr[:k_end]; u_emg_obs_arr = u_emg_obs_arr[:k_end]
+    MA = MA[:k_end]; MF = MF[:k_end]; MR = MR[:k_end]
+    tau_spast_arr = tau_spast_arr[:k_end]; tau_ext_active_arr = tau_ext_active_arr[:k_end]
+    slack_state_arr = slack_state_arr[:k_end]; obs_mf_arr = obs_mf_arr[:k_end]; obs_slk_arr = obs_slk_arr[:k_end]
+
     cyc_roms, sparc_cycles = [], []
     cyc_slk_list, cyc_pres_list, cyc_eff_list, ss_roms = [], [], [], []
-    for c in range(n_cycles):
-        i0, i1 = int(c * T_cycle / dt), int((c + 1) * T_cycle / dt)
+    for c in range(used_cycles):
+        i0, i1 = int(c * T_cycle / dt), min(k_end, int((c + 1) * T_cycle / dt))
+        if i1 <= i0:
+            continue
         cyc_slk_list.append(float(100.0 * np.mean(slack_state_arr[i0:i1] > 0.35)))
         cyc_pres_list.append(float(np.mean(P_kpa[i0:i1])))
         cyc_eff_list.append(float(np.mean(u_vol_arr[i0:i1])))
@@ -461,8 +521,8 @@ def simulate_clinical_session(
         cyc_roms.append(rom_c)
         if c >= 3:
             ss_roms.append(rom_c)
-        i_ext_end = int((c * T_cycle + T_ext + 0.9) / dt)
-        if np.max(np.abs(vel_dps[i0:i_ext_end])) > 4.0:
+        i_ext_end = min(k_end, int((c * T_cycle + T_ext + 0.9) / dt))
+        if i_ext_end > i0 + 16 and np.max(np.abs(vel_dps[i0:i_ext_end])) > 4.0:
             sparc_cycles.append(compute_sparc(vel_dps[i0:i_ext_end], fs=1.0 / dt))
 
     rom_pct = float(np.mean(cyc_roms)) if cyc_roms else 0.0
@@ -473,22 +533,31 @@ def simulate_clinical_session(
     slack_pct = float(100.0 * np.mean(slack_state_arr > 0.35))
     ti_score, ti_unclipped = compute_ti_components(rom_pct, active_work_j, peak_spast, peak_mf, slack_pct)
 
-    i_ss = int(3 * T_cycle / dt)
+    i_ss = min(k_end, int(3 * T_cycle / dt))
     ss_rom = float(np.mean(ss_roms)) if ss_roms else rom_pct
-    ss_work = float(np.sum(tau_ext_active_arr[i_ss:] * np.deg2rad(np.maximum(0.0, -vel_dps[i_ss:]))) * dt) * (n_cycles / max(n_cycles - 3, 1))
-    ss_spast = float(np.max(tau_spast_arr[i_ss:]))
-    ss_mf = float(np.max(MF[i_ss:]))
-    ss_slk = float(100.0 * np.mean(slack_state_arr[i_ss:] > 0.35))
-    ss_pres = float(np.mean(P_kpa[i_ss:]))
-    ss_eff = float(np.mean(u_vol_arr[i_ss:]))
+    if i_ss < k_end:
+        ss_work = float(np.sum(tau_ext_active_arr[i_ss:] * np.deg2rad(np.maximum(0.0, -vel_dps[i_ss:]))) * dt) * (used_cycles / max(used_cycles - 3, 1))
+        ss_spast = float(np.max(tau_spast_arr[i_ss:]))
+        ss_mf = float(np.max(MF[i_ss:]))
+        ss_slk = float(100.0 * np.mean(slack_state_arr[i_ss:] > 0.35))
+        ss_pres = float(np.mean(P_kpa[i_ss:]))
+        ss_eff = float(np.mean(u_vol_arr[i_ss:]))
+    else:
+        ss_work, ss_spast, ss_mf, ss_slk, ss_pres, ss_eff = active_work_j, peak_spast, peak_mf, slack_pct, float(np.mean(P_kpa)), float(np.mean(u_vol_arr))
     ss_ti, ss_ti_unclipped = compute_ti_components(ss_rom, ss_work, ss_spast, ss_mf, ss_slk)
 
     out = {
         "subject": str(c_p["subject"]), "protocol": protocol, "seed": seed, "T_ext_s": float(T_ext),
         "P_ff_patient_kPa": float(P_ff_patient), "v_ctrl_th_dps": float(v_ctrl_th),
-        "rom_pct": rom_pct, "active_effort": active_work_j, "peak_spast_Nm": peak_spast,
+        "rom_pct": rom_pct, "active_effort": active_work_j,
+        "work_per_active_cycle_j": float(active_work_j / max(active_cycles_done, 1)),
+        "peak_spast_Nm": peak_spast,
         "peak_fatigue": peak_mf, "slacking_pct": slack_pct, "sparc": sparc_val,
-        "n_rest_cycles": int(n_micro_rests), "TI": ti_score, "TI_unclipped": ti_unclipped,
+        "n_rest_cycles": int(n_micro_rests),
+        "n_active_cycles": int(active_cycles_done),
+        "total_cycles": int(used_cycles),
+        "session_duration_s": float(len(t_arr) * dt),
+        "TI": ti_score, "TI_unclipped": ti_unclipped,
         "ss_rom_pct": ss_rom, "ss_active_effort": ss_eff, "ss_slacking_pct": ss_slk,
         "ss_pressure_kPa": ss_pres, "ss_TI": ss_ti, "ss_TI_unclipped": ss_ti_unclipped,
         "cyc_slacking_pct": cyc_slk_list, "cyc_pressure_kPa": cyc_pres_list, "cyc_active_effort": cyc_eff_list,
@@ -516,7 +585,7 @@ def run_matched_protocol_benchmark(
                 rows.append({k: v for k, v in res.items() if not k.startswith("cyc_")})
     df = pd.DataFrame(rows)
     sub_avg = df.groupby(["subject", "protocol"], as_index=False)[
-        ["TI", "TI_unclipped", "rom_pct", "active_effort", "peak_spast_Nm", "peak_fatigue", "slacking_pct", "sparc", "n_rest_cycles"]
+        ["TI", "TI_unclipped", "rom_pct", "active_effort", "work_per_active_cycle_j", "peak_spast_Nm", "peak_fatigue", "slacking_pct", "sparc", "n_rest_cycles", "n_active_cycles"]
     ].mean()
     sub_sd = df.groupby(["subject", "protocol"], as_index=False)["TI"].std().fillna(0.0)
     zero_var_counts = sub_sd.assign(zv=sub_sd["TI"] < 1e-9).groupby("protocol")["zv"].sum().to_dict()
@@ -534,6 +603,9 @@ def run_matched_protocol_benchmark(
             "TI_mean": float(dm["TI"].mean()), "TI_sd": float(dm["TI"].std()),
             "TI_unclipped_mean": float(dm["TI_unclipped"].mean()),
             "rom_pct": float(dm["rom_pct"].mean()), "active_effort": float(dm["active_effort"].mean()),
+            "work_per_active_cycle_j": float(dm["work_per_active_cycle_j"].mean()),
+            "n_active_cycles": float(dm["n_active_cycles"].mean()),
+            "n_rest_cycles": float(dm["n_rest_cycles"].mean()),
             "peak_spast_Nm": float(dm["peak_spast_Nm"].mean()), "peak_fatigue": float(dm["peak_fatigue"].mean()),
             "slacking_pct": float(dm["slacking_pct"].mean()), "sparc": float(dm["sparc"].mean()),
             "n_zero_var_subjects": int(zero_var_counts.get(proto, 0)),
@@ -831,3 +903,137 @@ def run_dual_state_and_sweet_spots(profiles: List[Dict]) -> Tuple[Dict, pd.DataF
                     "peak_spast_Nm": r["peak_spast_Nm"], "peak_fatigue": r["peak_fatigue"],
                 })
     return obs_bundle, pd.DataFrame(ss_rows)
+
+
+def run_decoder_in_loop_benchmark(
+    profiles: List[Dict],
+    loro_per_seed_df: pd.DataFrame,
+    loto_per_seed_df: pd.DataFrame,
+    seeds: Sequence[int] = (0, 1, 2, 3, 4),
+    model_name: str = "Hybrid_PINN_NMS",
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """End-to-end Module 2 -> Module 3 test injecting empirical per-subject 25 Hz decoding errors & PI guards."""
+    loro_sub = (
+        loro_per_seed_df[(loro_per_seed_df["model"] == model_name) & (loro_per_seed_df["group"] == "Stroke_Paretic")]
+        .groupby("subject")[["rmse_deg", "q90_err_deg"]]
+        .mean()
+    )
+    loto_sub = (
+        loto_per_seed_df[loto_per_seed_df["model"] == model_name]
+        .groupby("subject")[["rmse_deg", "q90_err_deg"]]
+        .mean()
+    )
+    conditions = [
+        ("Ideal_Feedback", "ideal", False),
+        ("Decoder_InLoop_LORO", "loro", False),
+        ("Decoder_InLoop_LORO_PIGuard", "loro", True),
+        ("Decoder_InLoop_LOTO_OOD", "loto", False),
+        ("Decoder_InLoop_LOTO_OOD_PIGuard", "loto", True),
+    ]
+    rows = []
+    for p in profiles:
+        sid = str(p["subject"])
+        for cond, mode, pi_guard in conditions:
+            if mode == "ideal":
+                fb = None
+                rmse_val, pi_hw = 0.0, 0.0
+            elif mode == "loro":
+                rmse_val = float(loro_sub.loc[sid, "rmse_deg"])
+                pi_hw = float(loro_sub.loc[sid, "q90_err_deg"])
+                fb = {"rmse_deg": rmse_val, "ar_rho": 0.85, "pi_halfwidth_deg": pi_hw, "pi_guard": pi_guard}
+            else:
+                rmse_val = float(loto_sub.loc[sid, "rmse_deg"])
+                pi_hw = float(loto_sub.loc[sid, "q90_err_deg"])
+                fb = {"rmse_deg": rmse_val, "ar_rho": 0.85, "pi_halfwidth_deg": pi_hw, "pi_guard": pi_guard}
+            for sd in seeds:
+                res = simulate_clinical_session(p, "P4_FS_AAN_Twin", seed=sd, decoder_feedback=fb)
+                rows.append({
+                    "subject": sid, "condition": cond, "seed": sd,
+                    "injected_rmse_deg": rmse_val, "pi_halfwidth_deg": pi_hw, "pi_guard": int(pi_guard),
+                    "TI": res["TI"], "rom_pct": res["rom_pct"], "active_effort": res["active_effort"],
+                    "peak_spast_Nm": res["peak_spast_Nm"], "peak_fatigue": res["peak_fatigue"],
+                    "slacking_pct": res["slacking_pct"], "sparc": res["sparc"],
+                })
+    df = pd.DataFrame(rows)
+    sub_avg = df.groupby(["subject", "condition"], as_index=False)[
+        ["injected_rmse_deg", "pi_halfwidth_deg", "TI", "rom_pct", "active_effort", "peak_spast_Nm", "peak_fatigue", "slacking_pct", "sparc"]
+    ].mean()
+    ideal_sub = sub_avg[sub_avg["condition"] == "Ideal_Feedback"].sort_values("subject")
+    sum_rows = []
+    for cond, _, _ in conditions:
+        dm = sub_avg[sub_avg["condition"] == cond].sort_values("subject")
+        runs = df[df["condition"] == cond]
+        diff = dm["TI"].to_numpy() - ideal_sub["TI"].to_numpy()
+        sum_rows.append({
+            "condition": cond,
+            "injected_rmse_mean_deg": float(dm["injected_rmse_deg"].mean()),
+            "pi_halfwidth_mean_deg": float(dm["pi_halfwidth_deg"].mean()),
+            "TI_mean": float(dm["TI"].mean()), "TI_sd": float(dm["TI"].std()),
+            "median_delta_TI_vs_ideal": float(np.median(diff)),
+            "rom_pct": float(dm["rom_pct"].mean()), "active_effort": float(dm["active_effort"].mean()),
+            "peak_spast_Nm": float(dm["peak_spast_Nm"].mean()), "peak_fatigue": float(dm["peak_fatigue"].mean()),
+            "max_peak_spast_Nm": float(runs["peak_spast_Nm"].max()),
+            "max_peak_fatigue": float(runs["peak_fatigue"].max()),
+            "n_spast_breaches": int((runs["peak_spast_Nm"] >= 0.14).sum()),
+            "n_fatigue_breaches": int((runs["peak_fatigue"] > 0.36).sum()),
+            "n_either_breach": int(((runs["peak_fatigue"] > 0.36) | (runs["peak_spast_Nm"] >= 0.14)).sum()),
+            "n_runs": int(len(runs)),
+            "slacking_pct": float(dm["slacking_pct"].mean()), "sparc": float(dm["sparc"].mean()),
+        })
+    return df, pd.DataFrame(sum_rows)
+
+
+def run_dose_matched_microrest_benchmark(
+    profiles: List[Dict],
+    target_active_cycles: int = 14,
+    seeds: Sequence[int] = (0, 1, 2, 3, 4),
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Compare micro-rest at fixed 14 total cycles vs. dose-matched 14 active extension cycles."""
+    specs = [
+        ("Abl3_wo_MicroRest_14Act", "Abl3_wo_MicroRest", None, 14),
+        ("P4_FS_AAN_FixedTime_14Tot", "P4_FS_AAN_Twin", None, 14),
+        ("P4_FS_AAN_DoseMatched_14Act", "P4_FS_AAN_Twin", int(target_active_cycles), 36),
+        ("Abl2_MatchedSpeed_DoseMatched_14Act", "Abl2_MatchedSpeed", int(target_active_cycles), 36),
+    ]
+    rows = []
+    for p in profiles:
+        for cond, proto, tgt_act, n_cyc in specs:
+            for sd in seeds:
+                res = simulate_clinical_session(
+                    p, proto, seed=sd, n_cycles=n_cyc,
+                    target_active_cycles=tgt_act, max_cycles=n_cyc,
+                )
+                rows.append({
+                    "subject": str(p["subject"]), "condition": cond, "seed": sd,
+                    "n_active_cycles": res["n_active_cycles"], "n_rest_cycles": res["n_rest_cycles"],
+                    "total_cycles": res["total_cycles"], "session_duration_s": res["session_duration_s"],
+                    "rom_pct": res["rom_pct"], "active_effort": res["active_effort"],
+                    "work_per_active_cycle_j": res["work_per_active_cycle_j"],
+                    "peak_spast_Nm": res["peak_spast_Nm"], "peak_fatigue": res["peak_fatigue"],
+                    "slacking_pct": res["slacking_pct"], "sparc": res["sparc"], "TI": res["TI"],
+                })
+    df = pd.DataFrame(rows)
+    sub_avg = df.groupby(["subject", "condition"], as_index=False).mean(numeric_only=True)
+    base = sub_avg[sub_avg["condition"] == "Abl3_wo_MicroRest_14Act"].sort_values("subject")
+    sum_rows = []
+    for cond, _, _, _ in specs:
+        dm = sub_avg[sub_avg["condition"] == cond].sort_values("subject")
+        sum_rows.append({
+            "condition": cond,
+            "n_active_cycles": float(dm["n_active_cycles"].mean()),
+            "n_rest_cycles": float(dm["n_rest_cycles"].mean()),
+            "total_cycles": float(dm["total_cycles"].mean()),
+            "session_duration_s": float(dm["session_duration_s"].mean()),
+            "TI_mean": float(dm["TI"].mean()), "TI_sd": float(dm["TI"].std()),
+            "rom_pct": float(dm["rom_pct"].mean()),
+            "active_effort": float(dm["active_effort"].mean()),
+            "work_per_active_cycle_j": float(dm["work_per_active_cycle_j"].mean()),
+            "peak_spast_Nm": float(dm["peak_spast_Nm"].mean()),
+            "peak_fatigue": float(dm["peak_fatigue"].mean()),
+            "median_delta_fatigue_vs_wo_rest": float(np.median(dm["peak_fatigue"].to_numpy() - base["peak_fatigue"].to_numpy())),
+            "median_delta_work_vs_wo_rest": float(np.median(dm["active_effort"].to_numpy() - base["active_effort"].to_numpy())),
+            "n_profiles_lower_fatigue": int(np.sum(dm["peak_fatigue"].to_numpy() < base["peak_fatigue"].to_numpy() - 1e-6)),
+            "n_profiles_higher_work": int(np.sum(dm["active_effort"].to_numpy() > base["active_effort"].to_numpy() + 1e-6)),
+            "sparc": float(dm["sparc"].mean()),
+        })
+    return df, pd.DataFrame(sum_rows)

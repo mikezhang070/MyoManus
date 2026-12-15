@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from stroke_hand_twin.dataset_loader import emg_envelope_25hz, fit_apply_train_only_scaling
+from stroke_hand_twin.dataset_loader import compute_causal_filter_group_delay, emg_envelope_25hz, fit_apply_train_only_scaling
 from stroke_hand_twin.trait_state_observability import summarize_figshare_subject_level
 from stroke_hand_twin.causal_kinematic_decoder import (
     assert_model_strictly_causal,
@@ -38,6 +38,8 @@ from stroke_hand_twin.neuromechanical_model import (
     validate_4d_biomarker_construct_validity,
 )
 from stroke_hand_twin.exoglove_control_sim import (
+    run_decoder_in_loop_benchmark,
+    run_dose_matched_microrest_benchmark,
     run_matched_protocol_benchmark,
     run_plant_mismatch_stress_suite,
     run_single_factor_calibration_decomp,
@@ -228,3 +230,34 @@ def test_mismatch_sensitivity_and_slacking_invariants():
     for cmp_p in ("Abl2_MatchedSpeed", "Abl2_OnlyPopPff", "Abl2_OnlyPopVth"):
         mrg = p4_tex.merge(dec_df.loc[dec_df["protocol"] == cmp_p, ["subject", "T_ext_s"]], on="subject", suffixes=("_p4", "_cmp"))
         assert np.allclose(mrg["T_ext_s_p4"], mrg["T_ext_s_cmp"])
+
+
+def test_decoder_in_loop_dose_matched_and_filter_group_delay():
+    """Verify Module 2->3 decoder-in-the-loop feedback, dose-matched 14-active-cycle micro-rests, and filter group delay."""
+    gd_df = compute_causal_filter_group_delay()
+    sub_gd = gd_df[gd_df["freq_hz"] <= 3.0]["emg_6hz_lp_group_delay_ms"]
+    assert float(sub_gd.min()) > 65.0 and float(sub_gd.max()) < 85.0
+
+    profiles = [
+        {"subject": f"ST0{i+1}", "L_CA": 4, "alpha_ext": 0.85, "beta_coact": 0.30, "gamma_spast": 0.50, "K_pass": 0.98}
+        for i in range(2)
+    ]
+    loro_syn = pd.DataFrame([
+        {"subject": p["subject"], "group": "Stroke_Paretic", "seed": 42, "model": "Hybrid_PINN_NMS", "rmse_deg": 4.8, "q90_err_deg": 8.0}
+        for p in profiles
+    ])
+    loto_syn = pd.DataFrame([
+        {"subject": p["subject"], "held_task": 1, "seed": 42, "model": "Hybrid_PINN_NMS", "rmse_deg": 8.8, "q90_err_deg": 14.5}
+        for p in profiles
+    ])
+    dil_df, dil_sum = run_decoder_in_loop_benchmark(profiles, loro_syn, loto_syn, seeds=(0,))
+    assert len(dil_sum) == 5 and np.all(np.isfinite(dil_sum["TI_mean"]))
+    assert np.all(dil_df["injected_rmse_deg"] >= 0.0)
+
+    dose_df, dose_sum = run_dose_matched_microrest_benchmark(profiles, target_active_cycles=14, seeds=(0,))
+    assert len(dose_sum) == 4
+    dm_p4 = dose_df[dose_df["condition"] == "P4_FS_AAN_DoseMatched_14Act"]
+    wo_r = dose_df[dose_df["condition"] == "Abl3_wo_MicroRest_14Act"]
+    assert np.all(dm_p4["n_active_cycles"] == 14)
+    assert float(dm_p4["peak_fatigue"].mean()) < float(wo_r["peak_fatigue"].mean())
+    assert float(dm_p4["active_effort"].mean()) > float(wo_r["active_effort"].mean())
