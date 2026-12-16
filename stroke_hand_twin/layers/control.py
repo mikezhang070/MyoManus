@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pandas as pd
 
-from stroke_hand_twin.dataset_loader import compute_causal_filter_group_delay
 from stroke_hand_twin.exoglove_control_sim import (
     build_stroke_profiles,
     run_decoder_in_loop_benchmark,
@@ -25,6 +24,26 @@ def run_stage3(res_dir: Path) -> None:
     t0 = time.perf_counter()
     bio_df = pd.read_csv(res_dir / "module2_4d_biomarkers.csv")
     profiles = build_stroke_profiles(bio_df)
+
+    fixed = pd.read_csv(res_dir / "module2_loro_per_seed.csv")
+    ood = pd.read_csv(res_dir / "module2_loto_ood_per_seed.csv")
+    for table in (fixed, ood):
+        if ("run_fingerprint" not in table or table["run_fingerprint"].isna().any()
+                or table["run_fingerprint"].nunique() != 1):
+            raise ValueError("Stage3 requires fresh stage2a and both stage2c parts")
+    token = fixed["run_fingerprint"].iloc[0]
+    if ood["run_fingerprint"].iloc[0] != token:
+        raise ValueError("Mismatched fixed temporal hold-out and LOTO runs")
+    for part in (1, 2):
+        path = res_dir / f"module2_loto_part{part}.csv"
+        if path.exists() and set(pd.read_csv(path, usecols=["run_fingerprint"])["run_fingerprint"]) != {token}:
+            raise ValueError("LOTO merge is stale. Complete both stage2c parts.")
+    dil_df, dil_sum = run_decoder_in_loop_benchmark(profiles, fixed, ood)
+    dil_df["run_fingerprint"] = token
+    dil_df.to_csv(res_dir / "module3_decoder_in_loop_runs.csv", index=False)
+    dil_sum.to_csv(res_dir / "module3_decoder_in_loop_summary.csv", index=False)
+    print("\nModule 2 to Module 3, empirical decoder error replay", flush=True)
+    print(dil_sum.to_string(index=False), flush=True)
 
     m3_df, m3_sum = run_matched_protocol_benchmark(profiles, seeds=(0, 1, 2, 3, 4))
     m3_df.to_csv(res_dir / "module3_matched_7variant_runs.csv", index=False)
@@ -61,24 +80,11 @@ def run_stage3(res_dir: Path) -> None:
     print("\nSteady-State Slacking Recovery (115 kPa Floor):")
     print(slk_sum.to_string(index=False))
 
-    loro_p = res_dir / "module2_loro_per_seed.csv"
-    loto_p = res_dir / "module2_loto_ood_per_seed.csv"
-    if loro_p.is_file() and loto_p.is_file():
-        dil_df, dil_sum = run_decoder_in_loop_benchmark(profiles, pd.read_csv(loro_p), pd.read_csv(loto_p), seeds=(0, 1, 2, 3, 4))
-        dil_df.to_csv(res_dir / "module3_decoder_in_loop_runs.csv", index=False)
-        dil_sum.to_csv(res_dir / "module3_decoder_in_loop_summary.csv", index=False)
-        print("\nModule 2 -> Module 3 Decoder-in-the-Loop Summary:")
-        print(dil_sum[["condition", "injected_rmse_mean_deg", "TI_mean", "peak_spast_Nm", "peak_fatigue", "n_either_breach", "sparc"]].to_string(index=False))
-
     dose_df, dose_sum = run_dose_matched_microrest_benchmark(profiles, target_active_cycles=14, seeds=(0, 1, 2, 3, 4))
+    dose_df["run_fingerprint"] = token
     dose_df.to_csv(res_dir / "module3_dose_matched_runs.csv", index=False)
     dose_sum.to_csv(res_dir / "module3_dose_matched_summary.csv", index=False)
     print("\nModule 3 Dose-Matched 14-Active-Cycle Micro-Rest Summary:")
     print(dose_sum[["condition", "n_active_cycles", "n_rest_cycles", "session_duration_s", "TI_mean", "active_effort", "work_per_active_cycle_j", "peak_fatigue"]].to_string(index=False))
-
-    gd_df = compute_causal_filter_group_delay()
-    gd_df.to_csv(res_dir / "module2_filter_group_delay.csv", index=False)
-    print("\nCausal 4th-Order 6 Hz Butterworth Group Delay (ms):")
-    print(gd_df.to_string(index=False))
 
     print(f"Stage 3 completed in {time.perf_counter() - t0:.1f}s")

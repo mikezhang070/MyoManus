@@ -22,11 +22,10 @@ def run_stage1(figshare_dir: Path, physiomio_dir: Path, res_dir: Path, causal_ca
     download_figshare_lucchetti2025(figshare_dir)
     stage_verified_physiomio_tables(physiomio_dir, res_dir)
     m1_meta = run_figshare_cross_cohort_observability(figshare_dir, res_dir)
-    print("Module 1 Summary:", json.dumps(m1_meta, indent=2))
 
     # Build BOTH online causal sosfilt cache (MAINLINE) and offline filtfilt cache (sensitivity)
-    bundle = load_or_build_cache(figshare_dir, causal_cache_path, causal_emg=True)
     load_or_build_cache(figshare_dir, offline_cache_path, causal_emg=False)
+    bundle = load_or_build_cache(figshare_dir, causal_cache_path, causal_emg=True)
     all_raw, all_meta = bundle["raw_data"], bundle["meta"]
 
     counts_by_group: dict[str, int] = {}
@@ -36,6 +35,7 @@ def run_stage1(figshare_dir: Path, physiomio_dir: Path, res_dir: Path, causal_ca
     m1_path = res_dir / "module1_summary.json"
     m1_meta["figshare_trial_counts_by_group"] = counts_by_group
     m1_path.write_text(json.dumps(m1_meta, indent=2), encoding="utf-8")
+    print("Module 1 Summary:", json.dumps(m1_meta, indent=2), flush=True)
 
     raw_rows = []
     for sid in sorted(all_raw.keys()):

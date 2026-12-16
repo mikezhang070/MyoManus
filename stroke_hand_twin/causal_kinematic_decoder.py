@@ -1,23 +1,24 @@
 """Strictly Causal Multi-Baseline Hand Kinematic Decoding & Personalization Benchmark Suite.
 
-Methodological guarantees:
+Evaluation design:
   1. Online Causal Mainline: all primary benchmarks run on strictly causal `sosfilt` EMG front-ends
      with strictly causal decoders (zero future EMG or network lookahead). Offline `filtfilt` is kept
      strictly as a separate sensitivity comparison (`run_offline_filtfilt_sensitivity`).
   2. Nested Validation Tuning + Out-of-Sample Split Conformal 90% PI Calibration:
-     each neural baseline is tuned over an equal budget on an internal training validation split
-     (Rep 3 in LORO), and conformal 90% PI scaling (`q_scale`) is fitted strictly out-of-sample
-     on those held-out validation residuals (`q_lvl = ceil(0.90*(n+1))/n`).
+     For the fixed temporal hold-out select learning rate on rep 2, refit on reps 1-2,
+     calibrate on rep 3, then test on reps 4+. Frame dependence limits coverage claims.
   3. Explicit Initial-Angle Disclosure & Pure-sEMG Blind Control:
      `use_init_theta=True` (encoder-initialized at t=0) vs. `use_init_theta=False` (pure-sEMG
      blind mode using only training-set resting angle, zero test theta[0]).
   4. Objective Representative Trial Selection (`Fig 4`): selects the held-out stroke trial whose
-     Hybrid PINN RMSE is closest to the stroke cohort median.
-  5. End-to-End CPU `batch=1` Streaming Latency (`emg_sosfilt + physics_ode + neural_step`).
+     MyoManus RMSE is closest to the stroke cohort median.
+  5. Estimated CPU `batch=1` component times (`emg_sosfilt + physics_ode + neural_step`).
   6. Two-Sided Primary Wilcoxon + Holm-Bonferroni (`p_2s`) reported alongside one-sided tests.
 """
 from __future__ import annotations
 
+import gc
+import json
 import os
 import platform
 import time
@@ -36,6 +37,13 @@ from .dataset_loader import FS_SIM, buchanan_activation, fit_apply_train_only_sc
 from .neuromechanical_model import fit_physics_core_convex, simulate_physics_batch
 
 
+def _begin_subject(sid, device):
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    print(f"Decoding {sid} on {device}", flush=True)
+
+
 def set_all_seeds(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -44,6 +52,14 @@ def set_all_seeds(seed: int) -> None:
     if hasattr(torch.backends, "cudnn"):
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
+
+
+def _paired_wilcoxon(x, y, alternative):
+    if not np.isfinite([x, y]).all():
+        raise ValueError("Nonfinite paired contrast")
+    if np.array_equal(x, y):
+        return 0.0, 1.0
+    return wilcoxon(x, y, alternative=alternative)
 
 
 def holm_bonferroni(pvals: Dict[str, float]) -> Dict[str, float]:
@@ -211,7 +227,7 @@ def make_batch_tensors(
     P_th = np.zeros((B, Tmax), dtype=np.float32)
     M = np.zeros((B, Tmax), dtype=np.float32)
 
-    for i, (tr, ph) in enumerate(zip(trials, phys_roll)):
+    for i, (tr, ph) in enumerate(zip(trials, phys_roll, strict=True)):
         L = lens[i]
         th0 = float(tr["theta"][0]) if use_init_theta else float(train_theta_mean)
         base = np.column_stack([
@@ -244,6 +260,30 @@ def make_batch_tensors(
     )
 
 
+def _velocity_lag_ms(pred, target):
+    """Peak overlap Pearson correlation within ±8 frames. Positive means delayed prediction."""
+    x, y = np.diff(pred), np.diff(target)
+    scores = []
+    for lag in range(-8, 9):
+        a, b = x[max(lag, 0):len(x) + min(lag, 0)], y[max(-lag, 0):len(y) - max(lag, 0)]
+        if len(a) < max(8, len(x) // 2):
+            continue
+        a, b = a - a.mean(), b - b.mean()
+        norm = np.linalg.norm(a) * np.linalg.norm(b)
+        if norm > 1e-12:
+            scores.append((round(float(a @ b / norm), 12), -abs(lag), lag))
+    return max(scores)[2] * 1000.0 / FS_SIM if scores else np.nan
+
+
+def _replay_trace(trials, preds, stds):
+    """Keep signed errors and calibrated half-widths paired within each held-out trial."""
+    blocks = []
+    for trial, pred, sd in zip(trials, preds, stds, strict=True):
+        err = np.asarray(pred, dtype=float) - trial["theta"]
+        blocks.append(np.column_stack((err, 1.645 * np.maximum(sd, 0.5))).tolist())
+    return json.dumps(blocks, allow_nan=False, separators=(",", ":"))
+
+
 def evaluate_predictions(
     eval_trials: List[Dict],
     pred_list: List[np.ndarray],
@@ -251,10 +291,14 @@ def evaluate_predictions(
     dt: float = 1.0 / FS_SIM,
 ) -> Dict[str, float]:
     """Compute subject-level RMSE, MAE, velocity Pearson r, Q90 absolute error, and 90% PI coverage."""
+    if not eval_trials or (std_list is not None and len(std_list) != len(eval_trials)):
+        raise ValueError("Empty trials or mismatched interval count")
     rmses, maes, vrs, q90s, covs = [], [], [], [], []
-    for idx, (tr, yp) in enumerate(zip(eval_trials, pred_list)):
+    for idx, (tr, yp) in enumerate(zip(eval_trials, pred_list, strict=True)):
         yt = np.asarray(tr["theta"], dtype=float)
         yp = np.asarray(yp, dtype=float)
+        if yt.ndim != 1 or yp.shape != yt.shape or len(yt) < 2 or not np.isfinite([yt, yp]).all():
+            raise ValueError("Invalid or misaligned prediction and target")
         err = yt - yp
         rmses.append(float(np.sqrt(np.mean(err ** 2))))
         maes.append(float(np.mean(np.abs(err))))
@@ -264,6 +308,8 @@ def evaluate_predictions(
             vrs.append(float(pearsonr(vt, vp)[0]))
         if std_list is not None:
             sd = np.maximum(np.asarray(std_list[idx], dtype=float), 0.5)
+            if sd.shape != yt.shape or not np.isfinite(sd).all():
+                raise ValueError("Invalid prediction interval")
             covs.append(float(np.mean(np.abs(err) <= 1.645 * sd) * 100.0))
     return {
         "rmse_deg": float(np.mean(rmses)),
@@ -324,7 +370,6 @@ def _fit_neural_weights(
     arch: str,
     seed: int,
     device: torch.device,
-    hybrid_residual: bool,
     w_vel: float,
     epochs: int,
     lr: float,
@@ -348,10 +393,9 @@ def _fit_neural_weights(
         log_v = torch.clamp(log_v, -1.5, 5.0)
         l_pos = (F.smooth_l1_loss(mu, Ytr_d, beta=2.0, reduction="none") * Mtr_d).sum() / M_sum
         l_bc = (0.25 * (mu[:, 0] ** 2).mean()) if use_init_theta else 0.0
-        l_reg = (0.002 * ((mu ** 2) * Mtr_d).sum() / M_sum) if hybrid_residual else 0.0
         err_det = (Ytr_d - mu.detach()) ** 2
         l_unc = 0.15 * ((0.5 * (torch.exp(-log_v) * err_det + log_v)) * Mtr_d).sum() / M_sum
-        loss = l_pos + l_bc + l_reg + l_unc
+        loss = l_pos + l_bc + l_unc  # identical objective for direct and residual heads
         if w_vel > 0.0 and mu.shape[1] > 2:
             dmu = mu[:, 1:] - mu[:, :-1]
             dy = Ytr_d[:, 1:] - Ytr_d[:, :-1]
@@ -392,22 +436,22 @@ def _conformal_scale_from_val(
     Mval: torch.Tensor,
     device: torch.device,
 ) -> float:
-    """Out-of-sample split conformal scaling factor for nominal 90% PI (zero in-sample optimism)."""
+    """Frame-level split calibration for a nominal 90% PI, conditional on the fitted model."""
     model.eval()
     with torch.no_grad():
         mu_v, lv_v = model(Xval.to(device))
         sd_v = torch.exp(0.5 * torch.clamp(lv_v, -1.5, 5.0)).cpu()
         valid = Mval > 0.5
-        z_v = (torch.abs(Yval - mu_v.cpu())[valid] / (sd_v[valid] + 1e-4)).numpy()
+        z_v = (torch.abs(Yval - mu_v.cpu())[valid] / sd_v[valid]).numpy()
     n_v = len(z_v)
-    if n_v < 5:
-        return 1.25
-    q_lvl = min(1.0, float(np.ceil(0.90 * (n_v + 1))) / float(n_v))
-    return float(np.clip(np.quantile(z_v, q_lvl) / 1.645, 0.85, 4.0))
+    rank = int(np.ceil(0.90 * (n_v + 1)))
+    if rank > n_v or not np.isfinite(z_v).all():
+        raise ValueError("Insufficient or invalid split calibration scores")
+    return float(np.partition(z_v, rank - 1)[rank - 1] / 1.645)
 
 
 def prepare_train_calib(train_raw: List[Dict], test_raw: List[Dict], use_buchanan: bool = True, use_init_theta: bool = True):
-    """Split training repetitions so learning-rate selection, conformal calibration, and the final fit use different trials.
+    """Select the learning rate inside the fit split. Reserve separate trials for calibration.
 
     The last training repetition is calibration only. The preceding repetition selects the learning rate.
     Scaling and the physics fit used by the tested model exclude the calibration repetition.
@@ -477,8 +521,9 @@ def train_and_predict_neural(
     arch_epochs = epochs if epochs is not None else (180 if arch in ("lstm", "gru") else 150)
     lr_grid = (3e-3, 8e-3) if arch in ("lstm", "gru") else (2e-3, 4e-3)
     best_lr = lr_grid[-1]
-    q_scale = 1.25
 
+    if tune_and_conformal and (not calib_trials or not phys_calib):
+        raise ValueError("Conformal prediction requires independent calibration trials")
     if tune_and_conformal and select_trials and phys_select:
         lr_train = select_train if select_train is not None else train_trials
         lr_phys = phys_select_train if phys_select_train is not None else phys_tr
@@ -492,13 +537,16 @@ def train_and_predict_neural(
         best_rmse = float("inf")
         for cand_lr in lr_grid:
             m_cand = _fit_neural_weights(
-                Xitr, Yitr, Mitr, arch, seed, device, hybrid_residual, w_vel,
+                Xitr, Yitr, Mitr, arch, seed, device, w_vel,
                 max(80, int(0.8 * arch_epochs)), cand_lr, use_init_theta,
             )
             with torch.no_grad():
-                mu_va, _ = m_cand(Xsel.to(device))
+                mu_va, variance_va = m_cand(Xsel.to(device))
                 va_err = (Ysel - mu_va.cpu())[Msel > 0.5].numpy()
                 va_rmse = float(np.sqrt(np.mean(va_err ** 2)))
+            del m_cand, mu_va, variance_va
+            if not np.isfinite(va_rmse):
+                raise FloatingPointError(f'Nonfinite validation RMSE for {arch}, seed={seed}')
             if va_rmse < best_rmse:
                 best_rmse = va_rmse
                 best_lr = cand_lr
@@ -506,14 +554,14 @@ def train_and_predict_neural(
     Xtr, Ytr, _, Mtr, _ = make_batch_tensors(train_trials, phys_tr, use_physics_feats, use_buchanan, hybrid_residual, use_init_theta, tr_theta0_mean)
     Xte, _, Pte, _, lens_te = make_batch_tensors(eval_trials, phys_te, use_physics_feats, use_buchanan, hybrid_residual, use_init_theta, tr_theta0_mean)
 
-    model = _fit_neural_weights(Xtr, Ytr, Mtr, arch, seed, device, hybrid_residual, w_vel, arch_epochs, best_lr, use_init_theta)
+    model = _fit_neural_weights(Xtr, Ytr, Mtr, arch, seed, device, w_vel, arch_epochs, best_lr, use_init_theta)
 
-    if calib_trials is not None and phys_calib is not None:
+    if calib_trials and phys_calib:
         Xcal, Ycal, _, Mcal, _ = make_batch_tensors(
             calib_trials, phys_calib, use_physics_feats, use_buchanan, hybrid_residual, use_init_theta, tr_theta0_mean,
         )
         q_scale = _conformal_scale_from_val(model, Xcal, Ycal, Mcal, device)
-    elif not tune_and_conformal:
+    else:
         with torch.no_grad():
             mu_tr, lv_tr = model(Xtr.to(device))
             sd_tr = torch.exp(0.5 * torch.clamp(lv_tr, -1.5, 5.0))
@@ -539,7 +587,7 @@ def train_and_predict_neural(
     for i, (tr, L) in enumerate(zip(eval_trials, lens_te)):
         base = Pte_np[i, :L] if hybrid_residual else np.full(L, float(tr["theta"][0]) if use_init_theta else tr_theta0_mean, dtype=np.float32)
         preds.append(base + mu_np[i, :L])
-        stds.append(sd_np[i, :L])
+        stds.append(np.maximum(sd_np[i, :L], 0.5))
     return preds, stds, ms_per_trial
 
 
@@ -581,15 +629,17 @@ def run_loro_7model_benchmark(
     for sid in sorted(all_raw_data.keys()):
         if all_meta[sid]["group"] not in ("Healthy", "Stroke_Paretic"):
             continue
+        _begin_subject(sid, device)
         raw_trs = all_raw_data[sid]
         tr_raw = [t for t in raw_trs if t["rep_idx"] <= 3]
         te_raw = [t for t in raw_trs if t["rep_idx"] >= 4]
         if not tr_raw or not te_raw:
-            continue
+            raise ValueError(f"Missing fixed temporal training or test trials for {sid}")
 
         tr_s, phys_tr, cal_s, phys_cal, te_s, phys_te, sel_pack = prepare_train_calib(tr_raw, te_raw, use_buchanan=True)
+        timing_core = fit_physics_core_convex(tr_s, use_buchanan=True)
         t0_ph = time.perf_counter()
-        _ = [p["theta"] for p in phys_te]
+        simulate_physics_batch(te_s, timing_core, use_buchanan=True)
         ms_phys = 1000.0 * (time.perf_counter() - t0_ph) / max(len(te_s), 1)
 
         m_phys = evaluate_predictions(te_s, [p["theta"] for p in phys_te])
@@ -615,6 +665,8 @@ def run_loro_7model_benchmark(
                     calib_trials=cal_s, phys_calib=phys_cal,
                 )
                 met = evaluate_predictions(te_s, preds, stds)
+                if mname == "Hybrid_PINN_NMS":
+                    met["replay_25hz_json"] = _replay_trace(te_s, preds, stds)
                 rows.append({"subject": sid, "group": all_meta[sid]["group"], "seed": sd, "model": mname, **met, "ms_per_trial": ms_tr})
                 if all_meta[sid]["group"] == "Stroke_Paretic" and sd == seeds[0] and mname in ("Causal_TCN", "Hybrid_PINN_NMS"):
                     cached_pair[mname] = (preds, stds)
@@ -648,10 +700,10 @@ def run_loro_7model_benchmark(
         if mname == "Hybrid_PINN_NMS":
             continue
         oth = sub_avg[sub_avg["model"] == mname].sort_values("subject")
-        _, pr1 = wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="less")
-        _, pr2 = wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="two-sided")
-        _, pv1 = wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="greater")
-        _, pv2 = wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="two-sided")
+        _, pr1 = _paired_wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="less")
+        _, pr2 = _paired_wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="two-sided")
+        _, pv1 = _paired_wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="greater")
+        _, pv2 = _paired_wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="two-sided")
         p_rmse_1s[mname], p_rmse_2s[mname] = float(pr1), float(pr2)
         p_vr_1s[mname], p_vr_2s[mname] = float(pv1), float(pv2)
     h_rmse_1s = holm_bonferroni(p_rmse_1s)
@@ -707,17 +759,18 @@ def run_module2_ablation(
     device: torch.device | None = None,
     epochs: int | None = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Strictly causal train-only scaled 5-variant x 3-seed Module 2 ablation."""
+    """Six paired variants with train-only scaling and identical fitting budgets."""
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rows = []
     for sid in sorted(all_raw_data.keys()):
         if all_meta[sid]["group"] not in ("Healthy", "Stroke_Paretic"):
             continue
+        _begin_subject(sid, device)
         raw_trs = all_raw_data[sid]
         tr_raw = [t for t in raw_trs if t["rep_idx"] <= 3]
         te_raw = [t for t in raw_trs if t["rep_idx"] >= 4]
         if not tr_raw or not te_raw:
-            continue
+            raise ValueError(f"Missing fixed temporal training or test trials for {sid}")
         packs = {flag: prepare_train_calib(tr_raw, te_raw, use_buchanan=flag) for flag in (True, False)}
 
         for sd in seeds:
@@ -745,8 +798,8 @@ def run_module2_ablation(
         if vname == "Full_Hybrid_PINN_NMS":
             continue
         oth = sub_avg[sub_avg["variant"] == vname].sort_values("subject")
-        _, pr = wilcoxon(full["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="two-sided")
-        _, pv = wilcoxon(full["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="two-sided")
+        _, pr = _paired_wilcoxon(full["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="two-sided")
+        _, pv = _paired_wilcoxon(full["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="two-sided")
         p_rmse_raw[vname], p_vr_raw[vname] = float(pr), float(pv)
     p_rmse_holm = holm_bonferroni(p_rmse_raw)
     p_vr_holm = holm_bonferroni(p_vr_raw)
@@ -783,13 +836,15 @@ def run_loto_ood_subset(
     for sid in sorted(all_raw_data.keys()):
         if all_meta[sid]["group"] != "Stroke_Paretic":
             continue
+        _begin_subject(sid, device)
         raw_trs = all_raw_data[sid]
         tasks = sorted({t["task_idx"] for t in raw_trs})
         for hold_t in tasks:
+            print(f'LOTO {sid}, held task {hold_t}', flush=True)
             tr_raw = [t for t in raw_trs if t["task_idx"] != hold_t]
             te_raw = [t for t in raw_trs if t["task_idx"] == hold_t]
             if not tr_raw or not te_raw:
-                continue
+                raise ValueError(f"Missing LOTO trials for {sid}, task {hold_t}")
             tr_s, phys_tr, cal_s, phys_cal, te_s, phys_te, sel_pack = prepare_train_calib(tr_raw, te_raw, use_buchanan=True)
             sel_train, sel_eval, ph_sel_train, ph_sel_eval = (sel_pack if sel_pack is not None else (None, None, None, None))
 
@@ -820,6 +875,8 @@ def run_loto_ood_subset(
                         calib_trials=cal_s, phys_calib=phys_cal,
                     )
                     met = evaluate_predictions(te_s, preds, stds)
+                    if mname == "Hybrid_PINN_NMS":
+                        met["replay_25hz_json"] = _replay_trace(te_s, preds, stds)
                     rows.append({"subject": sid, "held_task": hold_t, "seed": sd, "model": mname, **met})
     return pd.DataFrame(rows)
 
@@ -894,8 +951,6 @@ def benchmark_cpu_b1_streaming_latency(in_dim: int = 19, seq_len: int = 150, n_r
 
     rows = []
     cpu_meta = cpu_runtime_identity()
-    x1 = torch.randn(1, seq_len, in_dim)
-    x_step = torch.randn(1, 61, in_dim)
     for mname, arch, uses_ode in [
         ("Causal_LSTM", "lstm", False),
         ("Causal_GRU", "gru", False),
@@ -903,7 +958,10 @@ def benchmark_cpu_b1_streaming_latency(in_dim: int = 19, seq_len: int = 150, n_r
         ("Causal_TCN", "tcn", False),
         ("Hybrid_PINN_NMS", "tcn", True),
     ]:
-        m = build_backbone(arch, in_dim).cpu().eval()
+        width = in_dim if uses_ode else 15
+        x1 = torch.randn(1, seq_len, width)
+        x_step = torch.randn(1, 61, width)
+        m = build_backbone(arch, width).cpu().eval()
         with torch.no_grad():
             _ = m(x1)
             t0 = time.perf_counter()
@@ -943,11 +1001,12 @@ def _run_subset_loro(
     for sid in sorted(raw_data.keys()):
         if all_meta[sid]["group"] not in ("Healthy", "Stroke_Paretic"):
             continue
+        _begin_subject(sid, device)
         raw_trs = raw_data[sid]
         tr_raw = [t for t in raw_trs if t["rep_idx"] <= 3]
         te_raw = [t for t in raw_trs if t["rep_idx"] >= 4]
         if not tr_raw or not te_raw:
-            continue
+            raise ValueError(f"Missing fixed temporal training or test trials for {sid}")
         tr_s, phys_tr, cal_s, phys_cal, te_s, phys_te, sel_pack = prepare_train_calib(
             tr_raw, te_raw, use_buchanan=True, use_init_theta=use_init_theta,
         )
@@ -977,7 +1036,10 @@ def _run_subset_loro(
                     select_trials=sel_eval, phys_select=ph_sel_eval,
                     calib_trials=cal_s, phys_calib=phys_cal,
                 )
-                rows.append({"subject": sid, "group": all_meta[sid]["group"], "seed": sd, "model": mname, **evaluate_predictions(te_s, preds, stds)})
+                metrics = evaluate_predictions(te_s, preds, stds)
+                lags = [_velocity_lag_ms(pred, tr["theta"]) for pred, tr in zip(preds, te_s)]
+                metrics["empirical_lag_ms"] = float(np.nanmean(lags)) if np.isfinite(lags).any() else np.nan
+                rows.append({"subject": sid, "group": all_meta[sid]["group"], "seed": sd, "model": mname, **metrics})
 
     df = pd.DataFrame(rows)
     sub_avg = df.groupby(["subject", "group", "model"], as_index=False)[["rmse_deg", "vel_r", "q90_err_deg", "cov90_pct"]].mean()
@@ -987,10 +1049,10 @@ def _run_subset_loro(
         if mname == "Hybrid_PINN_NMS":
             continue
         oth = sub_avg[sub_avg["model"] == mname].sort_values("subject")
-        _, pr1 = wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="less")
-        _, pr2 = wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="two-sided")
-        _, pv1 = wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="greater")
-        _, pv2 = wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="two-sided")
+        _, pr1 = _paired_wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="less")
+        _, pr2 = _paired_wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="two-sided")
+        _, pv1 = _paired_wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="greater")
+        _, pv2 = _paired_wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="two-sided")
         p_r1[mname], p_r2[mname], p_v1[mname], p_v2[mname] = float(pr1), float(pr2), float(pv1), float(pv2)
     h_r2 = holm_bonferroni(p_r2)
     h_v2 = holm_bonferroni(p_v2)
@@ -1063,56 +1125,50 @@ def run_causal_to_zerophase_target_eval(
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Audit causal-EMG to unshifted zero-phase target tracking plus direct target filter lag."""
     combined_raw: Dict[str, List[Dict]] = {}
-    sig_rmses, opt_lags_ms = [], []
-    for sid in sorted(causal_raw_data.keys()):
+    signal_rows = []
+
+    def index_trials(trials):
+        indexed = {(int(t["task_idx"]), int(t["rep_idx"])): t for t in trials}
+        if len(indexed) != len(trials):
+            raise ValueError("Duplicate task/repetition in target evaluation")
+        return indexed
+
+    if set(causal_raw_data) != set(offline_raw_data):
+        raise ValueError("Unpaired subjects in causal and offline caches")
+    for sid in sorted(causal_raw_data):
         if all_meta[sid]["group"] not in ("Healthy", "Stroke_Paretic"):
             continue
-        off_map = {(int(t["task_idx"]), int(t["rep_idx"])): t for t in offline_raw_data.get(sid, [])}
-        comb_trs = []
-        for tc in causal_raw_data[sid]:
-            key = (int(tc["task_idx"]), int(tc["rep_idx"]))
-            to = off_map.get(key)
-            if to is None:
-                continue
-            L = min(len(tc["u12_raw"]), len(to["theta"]))
-            if L < 15:
-                continue
-            th_c = np.asarray(tc["theta"][:L], dtype=float)
-            th_o = np.asarray(to["theta"][:L], dtype=float)
-            sig_rmses.append(float(np.sqrt(np.mean((th_c - th_o) ** 2))))
-            vc = np.diff(th_c); vo = np.diff(th_o)
-            vc = vc - vc.mean(); vo = vo - vo.mean()
-            denom = float(np.linalg.norm(vc) * np.linalg.norm(vo)) + 1e-12
-            best_lag, best_cc = 0, -1e9
-            for lag in range(-8, 9):  # positive lag = causal signal delayed behind zero-phase signal
-                if lag >= 0:
-                    a, b = vc[lag:], vo[:len(vo) - lag]
-                else:
-                    a, b = vc[:len(vc) + lag], vo[-lag:]
-                if len(a) < 8:
-                    continue
-                cc = float(np.dot(a, b) / denom)
-                if cc > best_cc:
-                    best_cc = cc
-                    best_lag = lag
-            opt_lags_ms.append(float(best_lag * 40.0))
-            comb_trs.append({
-                **tc,
-                "u12_raw": tc["u12_raw"][:L].copy(),
-                "theta": to["theta"][:L].copy(),
-            })
-        if comb_trs:
-            combined_raw[sid] = comb_trs
+        causal = index_trials(causal_raw_data[sid])
+        offline = index_trials(offline_raw_data[sid])
+        if (causal.keys() != offline.keys() or not any(rep >= 4 for _, rep in causal)
+                or not {1, 2, 3}.issubset({rep for _, rep in causal})):
+            raise ValueError(f"Unpaired trials or missing temporal hold-out for {sid}")
+        combined_raw[sid] = []
+        for key, tc in causal.items():
+            to = offline[key]
+            u = np.asarray(tc["u12_raw"])
+            x, y = np.asarray(tc["theta"], float), np.asarray(to["theta"], float)
+            if (x.ndim != 1 or x.shape != y.shape or x.size < 15 or u.shape != (x.size, 12)
+                    or tc.get("start_frame") != to.get("start_frame")
+                    or not np.isfinite(u).all() or not np.isfinite([x, y]).all()):
+                raise ValueError(f"Misaligned or invalid trial {sid} {key}")
+            if key[1] >= 4:
+                signal_rows.append((sid, np.sqrt(np.mean((x - y) ** 2)), _velocity_lag_ms(x, y)))
+            combined_raw[sid].append({**tc, "theta": y})
 
+    if not signal_rows:
+        raise ValueError("No matched held-out trials")
+    signals = pd.DataFrame(signal_rows, columns=["subject", "rmse", "lag"]).groupby("subject").mean()
     per_seed_df, summ_df = _run_subset_loro(
         combined_raw, all_meta,
         eval_models=["Causal_TCN", "Hybrid_PINN_NMS"],
-        seeds=seeds, device=device, use_init_theta=True,
+        seeds=seeds, device=device, use_init_theta=False,
     )
-    summ_df["empirical_lag_ms"] = np.nan
+    lag = per_seed_df.groupby(["model", "subject"])["empirical_lag_ms"].mean().groupby(level=0).mean()
+    summ_df["empirical_lag_ms"] = summ_df["model"].map(lag)
     sig_row = pd.DataFrame([{
         "model": "Target_Causal_vs_ZeroPhase_Signal",
-        "overall_rmse_deg": float(np.mean(sig_rmses)) if sig_rmses else np.nan,
+        "overall_rmse_deg": float(signals["rmse"].mean()),
         "stroke_rmse_deg": np.nan,
         "healthy_rmse_deg": np.nan,
         "vel_r": np.nan,
@@ -1121,7 +1177,7 @@ def run_causal_to_zerophase_target_eval(
         "holm_p_rmse_2s": np.nan,
         "wilcoxon_p_vel_r_2s": np.nan,
         "holm_p_vel_r_2s": np.nan,
-        "empirical_lag_ms": float(np.mean(opt_lags_ms)) if opt_lags_ms else np.nan,
+        "empirical_lag_ms": float(signals["lag"].mean()),
     }])
     return per_seed_df, pd.concat([summ_df, sig_row], ignore_index=True)
 
@@ -1135,10 +1191,10 @@ def summarize_loto_ood(loto_df: pd.DataFrame) -> pd.DataFrame:
         if mname == "Hybrid_PINN_NMS":
             continue
         oth = sub_avg[sub_avg["model"] == mname].sort_values("subject")
-        _, pr1 = wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="less")
-        _, pr2 = wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="two-sided")
-        _, pv1 = wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="greater")
-        _, pv2 = wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="two-sided")
+        _, pr1 = _paired_wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="less")
+        _, pr2 = _paired_wilcoxon(hyb["rmse_deg"].to_numpy(), oth["rmse_deg"].to_numpy(), alternative="two-sided")
+        _, pv1 = _paired_wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="greater")
+        _, pv2 = _paired_wilcoxon(hyb["vel_r"].to_numpy(), oth["vel_r"].to_numpy(), alternative="two-sided")
         p_r1[mname], p_r2[mname], p_v1[mname], p_v2[mname] = float(pr1), float(pr2), float(pv1), float(pv2)
     h_r1 = holm_bonferroni(p_r1)
     h_r2 = holm_bonferroni(p_r2)

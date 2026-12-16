@@ -20,6 +20,7 @@ Methodological scope:
 """
 from __future__ import annotations
 
+import json
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
@@ -115,6 +116,9 @@ def build_stroke_profiles(bio_df: pd.DataFrame) -> List[Dict]:
             "F_rate": float(0.052 * (1.28 - 0.48 * alpha)),
             "v_reflex_th": patient_reflex_threshold_dps(gamma),
         })
+    if not profiles or any(not np.isfinite(float(value)) for profile in profiles
+                           for key, value in profile.items() if key != "subject"):
+        raise ValueError("Missing or nonfinite stroke profiles")
     return profiles
 
 
@@ -249,8 +253,16 @@ def simulate_clinical_session(
     tau_pass_full_p = K_pass_p * rom_rad
     tau_coact_nom_p = beta_p * 0.55 * tau_ext_max_p
 
-    sim_cycles = int(max_cycles) if target_active_cycles is not None else int(n_cycles)
-    N = int(round(sim_cycles * T_cycle / dt))
+    if not np.isfinite(dt) or dt <= 0 or not np.isclose(T_cycle / dt, round(T_cycle / dt), rtol=0):
+        raise ValueError("dt must divide a cycle exactly")
+    counts = (n_cycles,) if target_active_cycles is None else (target_active_cycles, max_cycles)
+    if any(not isinstance(v, (int, np.integer)) or v <= 0 for v in counts):
+        raise ValueError("Cycle counts must be positive integers")
+    sim_cycles = counts[-1]
+    steps = round(T_cycle / dt)
+    if steps < 2:
+        raise ValueError("Need at least two steps per cycle")
+    N = sim_cycles * steps + 1  # initial state plus one state per integration interval
     t_arr = np.arange(N) * dt
 
     th_deg = np.zeros(N); th_deg[0] = th_rest_deg
@@ -259,7 +271,7 @@ def simulate_clinical_session(
     delay_buf = [0.0, 0.0]
     u_vol_arr = np.zeros(N); u_emg_obs_arr = np.zeros(N)
     MA = np.zeros(N); MF = np.zeros(N); MR = np.zeros(N); MR[0] = 1.0
-    tau_spast_arr = np.zeros(N); tau_ext_active_arr = np.zeros(N)
+    tau_spast_arr = np.zeros(N); work = np.zeros(N)
     slack_state_arr = np.zeros(N); obs_mf_arr = np.zeros(N); obs_slk_arr = np.zeros(N)
 
     slack_index, aan_gain, err_int = 0.0, 1.0, 0.0
@@ -267,23 +279,18 @@ def simulate_clinical_session(
     rng = np.random.default_rng(2026 + seed * 31 + sub_hash)
 
     use_dec_fb = decoder_feedback is not None
+    pi_gain_scale = pi_vel_scale = 1.0
     if use_dec_fb:
-        fb_rmse = float(decoder_feedback.get("rmse_deg", 0.0))
-        fb_rho = float(decoder_feedback.get("ar_rho", 0.85))
-        fb_pi_hw = float(decoder_feedback.get("pi_halfwidth_deg", 0.0))
-        fb_pi_guard = bool(decoder_feedback.get("pi_guard", False))
-        rng_dec = np.random.default_rng(9001 + seed * 131 + sub_hash * 19)
-        dec_err = 0.0
+        stride = round(0.04 / dt)
+        if stride < 1 or not np.isclose(stride * dt, 0.04, rtol=0):
+            raise ValueError("25 Hz feedback requires dt dividing 40 ms")
+        trace = np.asarray(decoder_feedback["trace"], float)
+        if (trace.ndim != 2 or trace.shape[1] != 3 or not len(trace)
+                or not np.isfinite(trace).all() or np.any(trace[:, 1] < 0)):
+            raise ValueError("Expected finite error, PI half-width and trial-start flag")
         th_hat = th_rest_deg
-        th_hat_prev = th_rest_deg
         vel_hat = 0.0
-        if fb_pi_guard and fb_pi_hw > 0.0:
-            pi_gain_scale = float(np.clip(1.0 - 0.02 * max(0.0, fb_pi_hw - 6.0), 0.75, 1.0))
-            pi_vel_scale = float(np.clip(1.0 - 0.015 * max(0.0, fb_pi_hw - 6.0), 0.85, 1.0))
-        else:
-            pi_gain_scale, pi_vel_scale = 1.0, 1.0
-    else:
-        pi_gain_scale, pi_vel_scale = 1.0, 1.0
+        updates = 0
 
     is_rest_cycle = [False] * sim_cycles
     n_micro_rests = 0
@@ -293,9 +300,9 @@ def simulate_clinical_session(
     prev_cyc = -1
 
     for k in range(1, N):
-        t = t_arr[k]
-        cyc = min(sim_cycles - 1, int(t // T_cycle))
-        t_in = t - cyc * T_cycle
+        t = t_arr[k - 1]
+        cyc, step = divmod(k - 1, steps)
+        t_in = step * dt
 
         if cyc != prev_cyc:
             if prev_cyc >= 0:
@@ -332,13 +339,18 @@ def simulate_clinical_session(
 
         err_deg = th_deg[k - 1] - th_ref
         if use_dec_fb:
-            if k % 2 == 1:  # 25 Hz causal decoder update (40 ms zero-order hold)
-                dec_err = fb_rho * dec_err + float(np.sqrt(max(0.0, 1.0 - fb_rho ** 2))) * fb_rmse * float(rng_dec.normal())
-                dec_err = float(np.clip(dec_err, -2.5 * fb_rmse, 2.5 * fb_rmse))
-                th_hat = float(np.clip(th_deg[k - 1] + dec_err, 0.0, 85.0))
-                vel_hat_raw = (th_hat - th_hat_prev) / (2.0 * dt)
-                vel_hat = 0.5 * vel_hat + 0.5 * vel_hat_raw
-                th_hat_prev = th_hat
+            if (k - 1) % stride == 0:
+                error, hw, restart = trace[updates % len(trace)]
+                prev = th_hat
+                th_hat = th_deg[k - 1] + error
+                # Do not differentiate jumps across unrelated recorded repetitions.
+                if updates and not restart:
+                    vel_hat = 0.5 * vel_hat + 0.5 * (th_hat - prev) / 0.04
+                if decoder_feedback["pi_guard"]:
+                    excess = max(0.0, hw - 6.0)
+                    pi_gain_scale = max(0.75, 1.0 - 0.02 * excess)
+                    pi_vel_scale = max(0.85, 1.0 - 0.015 * excess)
+                updates += 1
             err_ctrl = th_hat - th_ref
             open_spd_ctrl = max(0.0, -vel_hat)
         else:
@@ -452,7 +464,6 @@ def simulate_clinical_session(
         tau_glove = glove_torque_nm(P_kpa[k])
 
         sp_step_max = 0.0
-        tau_ext_active_step = tau_ext_max_p * u_eff_ext
         for sub_i in range(substeps):
             v_dps_now = np.rad2deg(vel_rad)
             ext_excess = np.deg2rad(max(0.0, -v_dps_now - v_reflex_p))
@@ -472,6 +483,7 @@ def simulate_clinical_session(
 
             acc_rad = (tau_pa + tau_coact + tau_sp - tau_ext_eff - tau_glove + tau_trem) / I_hand
             vel_rad = float(np.clip(vel_rad + dt_phys * acc_rad, -np.deg2rad(160.0), np.deg2rad(160.0)))
+            th_before = th_rad
             th_next = th_rad + dt_phys * vel_rad
             th_max_rad = np.deg2rad(85.0)
             if th_next <= 0.0:
@@ -484,31 +496,35 @@ def simulate_clinical_session(
                     vel_rad = 0.0
             else:
                 th_rad = float(th_next)
-            tau_ext_active_step = tau_ext_eff
+            work[k] += tau_ext_eff * max(0.0, th_before - th_rad)
 
         vel_dps[k] = np.rad2deg(vel_rad)
         th_deg[k] = np.rad2deg(th_rad)
         tau_spast_arr[k] = sp_step_max
-        tau_ext_active_arr[k] = tau_ext_active_step
         slack_state_arr[k] = slack_index
 
     if k_end == N and prev_cyc >= 0:
         executed_cycles += 1
         if not is_rest_cycle[prev_cyc]:
             active_cycles_done += 1
-    used_cycles = executed_cycles if executed_cycles > 0 else sim_cycles
+    used_cycles = executed_cycles
+    if target_active_cycles is not None and active_cycles_done != target_active_cycles:
+        raise RuntimeError(f"Only {active_cycles_done}/{target_active_cycles} active cycles within {max_cycles} cycles")
+    k_end -= 1  # completed intervals, excluding the initial state
+    if active_cycles_done + n_micro_rests != used_cycles or k_end != steps * used_cycles:
+        raise RuntimeError("Inconsistent session duration or dose")
 
-    t_arr = t_arr[:k_end]; th_deg = th_deg[:k_end]; vel_dps = vel_dps[:k_end]
-    P_kpa = P_kpa[:k_end]; P_cmd_arr = P_cmd_arr[:k_end]
-    u_vol_arr = u_vol_arr[:k_end]; u_emg_obs_arr = u_emg_obs_arr[:k_end]
-    MA = MA[:k_end]; MF = MF[:k_end]; MR = MR[:k_end]
-    tau_spast_arr = tau_spast_arr[:k_end]; tau_ext_active_arr = tau_ext_active_arr[:k_end]
-    slack_state_arr = slack_state_arr[:k_end]; obs_mf_arr = obs_mf_arr[:k_end]; obs_slk_arr = obs_slk_arr[:k_end]
+    t_arr = t_arr[1:k_end + 1]; th_deg = th_deg[1:k_end + 1]; vel_dps = vel_dps[1:k_end + 1]
+    P_kpa = P_kpa[1:k_end + 1]; P_cmd_arr = P_cmd_arr[1:k_end + 1]
+    u_vol_arr = u_vol_arr[1:k_end + 1]; u_emg_obs_arr = u_emg_obs_arr[1:k_end + 1]
+    MA = MA[1:k_end + 1]; MF = MF[1:k_end + 1]; MR = MR[1:k_end + 1]
+    tau_spast_arr = tau_spast_arr[1:k_end + 1]; work = work[1:k_end + 1]
+    slack_state_arr = slack_state_arr[1:k_end + 1]; obs_mf_arr = obs_mf_arr[1:k_end + 1]; obs_slk_arr = obs_slk_arr[1:k_end + 1]
 
     cyc_roms, sparc_cycles = [], []
     cyc_slk_list, cyc_pres_list, cyc_eff_list, ss_roms = [], [], [], []
     for c in range(used_cycles):
-        i0, i1 = int(c * T_cycle / dt), min(k_end, int((c + 1) * T_cycle / dt))
+        i0, i1 = c * steps, (c + 1) * steps
         if i1 <= i0:
             continue
         cyc_slk_list.append(float(100.0 * np.mean(slack_state_arr[i0:i1] > 0.35)))
@@ -527,7 +543,8 @@ def simulate_clinical_session(
 
     rom_pct = float(np.mean(cyc_roms)) if cyc_roms else 0.0
     sparc_val = float(np.mean(sparc_cycles)) if sparc_cycles else -10.0
-    active_work_j = float(np.sum(tau_ext_active_arr * np.deg2rad(np.maximum(0.0, -vel_dps))) * dt)
+    active_mask = ~np.repeat(is_rest_cycle[:used_cycles], steps)
+    active_work_j = float(work[active_mask].sum())
     peak_spast = float(np.max(tau_spast_arr))
     peak_mf = float(np.max(MF))
     slack_pct = float(100.0 * np.mean(slack_state_arr > 0.35))
@@ -536,7 +553,7 @@ def simulate_clinical_session(
     i_ss = min(k_end, int(3 * T_cycle / dt))
     ss_rom = float(np.mean(ss_roms)) if ss_roms else rom_pct
     if i_ss < k_end:
-        ss_work = float(np.sum(tau_ext_active_arr[i_ss:] * np.deg2rad(np.maximum(0.0, -vel_dps[i_ss:]))) * dt) * (used_cycles / max(used_cycles - 3, 1))
+        ss_work = float(work[i_ss:][active_mask[i_ss:]].sum()) * (used_cycles / max(used_cycles - 3, 1))
         ss_spast = float(np.max(tau_spast_arr[i_ss:]))
         ss_mf = float(np.max(MF[i_ss:]))
         ss_slk = float(100.0 * np.mean(slack_state_arr[i_ss:] > 0.35))
@@ -556,14 +573,19 @@ def simulate_clinical_session(
         "n_rest_cycles": int(n_micro_rests),
         "n_active_cycles": int(active_cycles_done),
         "total_cycles": int(used_cycles),
-        "session_duration_s": float(len(t_arr) * dt),
+        "session_duration_s": float(used_cycles * T_cycle),
         "TI": ti_score, "TI_unclipped": ti_unclipped,
         "ss_rom_pct": ss_rom, "ss_active_effort": ss_eff, "ss_slacking_pct": ss_slk,
         "ss_pressure_kPa": ss_pres, "ss_TI": ss_ti, "ss_TI_unclipped": ss_ti_unclipped,
         "cyc_slacking_pct": cyc_slk_list, "cyc_pressure_kPa": cyc_pres_list, "cyc_active_effort": cyc_eff_list,
     }
+    if use_dec_fb:
+        injected = trace[np.arange(updates) % len(trace)]
+        out.update(injected_rmse_deg=float(np.sqrt(np.mean(injected[:, 0] ** 2))),
+                   pi_halfwidth_deg=float(injected[:, 1].mean()), decoder_updates=updates)
     if return_trace:
         out["trace"] = {
+            "rest_cycles": is_rest_cycle[:used_cycles], "cycle_duration_s": T_cycle,
             "t": t_arr[::5].tolist(), "theta": th_deg[::5].tolist(), "pressure": P_kpa[::5].tolist(),
             "mf": MF[::5].tolist(), "mf_hat": obs_mf_arr[::5].tolist(),
             "slk": slack_state_arr[::5].tolist(), "slk_hat": obs_slk_arr[::5].tolist(),
@@ -579,6 +601,7 @@ def run_matched_protocol_benchmark(
     """Matched 9-protocol x 5-seed in-silico evaluation with descriptive effect sizes."""
     rows = []
     for p in profiles:
+        print(f"Matched protocols {p['subject']}", flush=True)
         for proto in MATCHED_PROTOCOLS:
             for sd in seeds:
                 res = simulate_clinical_session(p, proto, seed=sd)
@@ -686,6 +709,7 @@ def run_plant_mismatch_stress_suite(
 
     rows = []
     for reg_name, rel_err, is_struct in regimes:
+        print(f"Plant mismatch {reg_name}", flush=True)
         for p_idx, p in enumerate(profiles):
             for sd in seeds:
                 rng = np.random.default_rng(10000 + p_idx * 97 + sd * 13 + int(rel_err * 1000) + (777 if is_struct else 0))
@@ -890,6 +914,7 @@ def run_dual_state_and_sweet_spots(profiles: List[Dict]) -> Tuple[Dict, pd.DataF
     ss_rows = []
     for label, prof in [("Spasticity_Dom", p_spast), ("Stiffness_Dom", p_stiff)]:
         for spd in speeds:
+            print(f"Control grid {label}, speed={spd:g}", flush=True)
             for pk in pressures:
                 r = simulate_clinical_session(
                     prof, "P4_FS_AAN_Twin", seed=0, n_cycles=6,
@@ -912,17 +937,57 @@ def run_decoder_in_loop_benchmark(
     seeds: Sequence[int] = (0, 1, 2, 3, 4),
     model_name: str = "Hybrid_PINN_NMS",
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """End-to-end Module 2 -> Module 3 test injecting empirical per-subject 25 Hz decoding errors & PI guards."""
-    loro_sub = (
-        loro_per_seed_df[(loro_per_seed_df["model"] == model_name) & (loro_per_seed_df["group"] == "Stroke_Paretic")]
-        .groupby("subject")[["rmse_deg", "q90_err_deg"]]
-        .mean()
-    )
-    loto_sub = (
-        loto_per_seed_df[loto_per_seed_df["model"] == model_name]
-        .groupby("subject")[["rmse_deg", "q90_err_deg"]]
-        .mean()
-    )
+    """Replay 25 Hz out-of-sample error/PI blocks. No online EMG inference or test-error tuning."""
+    ids = [str(p["subject"]) for p in profiles]
+    if not ids or len(set(ids)) != len(ids) or not len(seeds) or len(set(seeds)) != len(seeds):
+        raise ValueError("Require unique profiles and simulation seeds")
+
+    def collect(frame, keys):
+        required = {"model", "subject", "seed", "replay_25hz_json", "rmse_deg", *keys}
+        if missing := required.difference(frame.columns):
+            raise ValueError(f"Rebuild stage2a and stage2c_p2, missing {sorted(missing)}")
+        data = frame[frame["model"] == model_name].copy()
+        if "group" in keys:
+            data = data[data["group"] == "Stroke_Paretic"]
+        data["subject"] = data["subject"].astype(str)
+        index = ["subject", "seed", *keys]
+        if "held_task" in keys:
+            expected_tasks = set(data["held_task"])
+            if any(set(group["held_task"]) != expected_tasks for _, group in data.groupby("subject")):
+                raise ValueError("Incomplete LOTO task coverage across profiles")
+        if (set(data["subject"]) != set(ids) or data.duplicated(index).any()
+                or data[index].isna().any().any()):
+            raise ValueError("Unpaired subjects, missing keys or duplicate decoder folds")
+        expected = set(data["seed"])
+        bank = {}
+        for sid, group in data.sort_values(index).groupby("subject"):
+            blocks = []
+            for _, fold in group.groupby(keys[0]):
+                if set(fold["seed"]) != expected:
+                    raise ValueError(f"Incomplete decoder seeds for {sid}")
+            for row in group.itertuples():
+                if not isinstance(row.replay_25hz_json, str):
+                    raise ValueError(f"Missing decoder replay for {sid}")
+                trials = json.loads(row.replay_25hz_json)
+                if not trials:
+                    raise ValueError(f"Empty decoder replay for {sid}")
+                rmses = []
+                for trial in trials:
+                    arr = np.asarray(trial, float)
+                    if (arr.ndim != 2 or arr.shape[1] != 2 or len(arr) < 2
+                            or not np.isfinite(arr).all() or np.any(arr[:, 1] <= 0)):
+                        raise ValueError(f"Invalid paired residuals/intervals for {sid}")
+                    rmses.append(np.sqrt(np.mean(arr[:, 0] ** 2)))
+                    blocks.append(np.column_stack((arr, np.arange(len(arr)) == 0)))
+                if not np.isclose(np.mean(rmses), row.rmse_deg, atol=1e-5):
+                    raise ValueError(f"Replay does not reproduce reported RMSE for {sid}")
+            bank[sid] = blocks
+        return bank, expected
+
+    fixed, fixed_seeds = collect(loro_per_seed_df, ["group"])
+    ood, ood_seeds = collect(loto_per_seed_df, ["held_task"])
+    if fixed_seeds != ood_seeds:
+        raise ValueError("Inconsistent decoder seeds across conditions")
     conditions = [
         ("Ideal_Feedback", "ideal", False),
         ("Decoder_InLoop_LORO", "loro", False),
@@ -933,23 +998,22 @@ def run_decoder_in_loop_benchmark(
     rows = []
     for p in profiles:
         sid = str(p["subject"])
+        print(f"Decoder error replay {sid}", flush=True)
         for cond, mode, pi_guard in conditions:
-            if mode == "ideal":
-                fb = None
-                rmse_val, pi_hw = 0.0, 0.0
-            elif mode == "loro":
-                rmse_val = float(loro_sub.loc[sid, "rmse_deg"])
-                pi_hw = float(loro_sub.loc[sid, "q90_err_deg"])
-                fb = {"rmse_deg": rmse_val, "ar_rho": 0.85, "pi_halfwidth_deg": pi_hw, "pi_guard": pi_guard}
-            else:
-                rmse_val = float(loto_sub.loc[sid, "rmse_deg"])
-                pi_hw = float(loto_sub.loc[sid, "q90_err_deg"])
-                fb = {"rmse_deg": rmse_val, "ar_rho": 0.85, "pi_halfwidth_deg": pi_hw, "pi_guard": pi_guard}
             for sd in seeds:
+                if mode == "ideal":
+                    # Match sampling, zero-order hold and velocity smoothing in the reference.
+                    fb = {"trace": np.zeros((1, 3)), "pi_guard": False}
+                else:
+                    blocks = (fixed if mode == "loro" else ood)[sid]
+                    order = np.random.default_rng(sd).permutation(len(blocks))
+                    fb = {"trace": np.concatenate([blocks[i] for i in order]), "pi_guard": pi_guard}
                 res = simulate_clinical_session(p, "P4_FS_AAN_Twin", seed=sd, decoder_feedback=fb)
                 rows.append({
                     "subject": sid, "condition": cond, "seed": sd,
-                    "injected_rmse_deg": rmse_val, "pi_halfwidth_deg": pi_hw, "pi_guard": int(pi_guard),
+                    "injected_rmse_deg": res["injected_rmse_deg"],
+                    "pi_halfwidth_deg": res["pi_halfwidth_deg"],
+                    "decoder_updates": res["decoder_updates"], "pi_guard": int(pi_guard),
                     "TI": res["TI"], "rom_pct": res["rom_pct"], "active_effort": res["active_effort"],
                     "peak_spast_Nm": res["peak_spast_Nm"], "peak_fatigue": res["peak_fatigue"],
                     "slacking_pct": res["slacking_pct"], "sparc": res["sparc"],
@@ -989,14 +1053,19 @@ def run_dose_matched_microrest_benchmark(
     seeds: Sequence[int] = (0, 1, 2, 3, 4),
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Compare micro-rest at fixed 14 total cycles vs. dose-matched 14 active extension cycles."""
+    if target_active_cycles != 14:
+        raise ValueError("The prespecified 14Act benchmark requires target_active_cycles=14")
+    if not profiles or not len(seeds) or len(set(seeds)) != len(seeds) or len({str(p["subject"]) for p in profiles}) != len(profiles):
+        raise ValueError("Require unique profiles and seeds")
     specs = [
-        ("Abl3_wo_MicroRest_14Act", "Abl3_wo_MicroRest", None, 14),
+        ("Abl3_wo_MicroRest_14Act", "Abl3_wo_MicroRest", 14, 14),
         ("P4_FS_AAN_FixedTime_14Tot", "P4_FS_AAN_Twin", None, 14),
         ("P4_FS_AAN_DoseMatched_14Act", "P4_FS_AAN_Twin", int(target_active_cycles), 36),
         ("Abl2_MatchedSpeed_DoseMatched_14Act", "Abl2_MatchedSpeed", int(target_active_cycles), 36),
     ]
     rows = []
     for p in profiles:
+        print(f"Dose matching {p['subject']}", flush=True)
         for cond, proto, tgt_act, n_cyc in specs:
             for sd in seeds:
                 res = simulate_clinical_session(

@@ -2,17 +2,19 @@
 
 Stages and output files match the previous single-file runner:
   --stage stage1     : screening layer (PhysioMio, Figshare observability, 4D biomarkers, both EMG caches)
-  --stage stage2a    : decoding layer, LORO
+  --stage stage2a    : decoding layer, fixed temporal hold-out
   --stage stage2b    : decoding layer, ablation
   --stage stage2c_p1 : decoding layer, LOTO part 1
   --stage stage2c_p2 : decoding layer, LOTO part 2
   --stage stage2d    : decoding layer, offline / blind / latency sensitivities
   --stage stage3     : control layer (matched protocols, mismatch, slacking)
-  --stage stage4     : figures Fig 2-10 and Fig S1-S3
+  --stage stage4     : figures Fig 2-10 and Fig S1-S6
 """
 from __future__ import annotations
 
 import argparse
+import gc
+import torch
 import sys
 from pathlib import Path
 
@@ -23,7 +25,6 @@ if str(ROOT) not in sys.path:
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from generate_figures import generate_all_figures
 from stroke_hand_twin.layers import (
     run_stage1,
     run_stage2a,
@@ -52,22 +53,38 @@ def main() -> None:
     )
     rdir.mkdir(parents=True, exist_ok=True); figdir.mkdir(parents=True, exist_ok=True)
 
-    if args.stage in ("stage1", "all"):
-        run_stage1(fdir, pdir, rdir, ccpath, ocpath)
-    if args.stage in ("stage2a", "all"):
-        run_stage2a(ccpath, rdir)
-    if args.stage in ("stage2b", "all"):
-        run_stage2b(ccpath, rdir)
-    if args.stage in ("stage2c_p1", "all"):
-        run_stage2c_part1(ccpath, rdir)
-    if args.stage in ("stage2c_p2", "all"):
-        run_stage2c_part2(ccpath, rdir)
-    if args.stage in ("stage2d", "all"):
-        run_stage2d_sensitivity(fdir, rdir, ccpath, ocpath)
-    if args.stage in ("stage3", "all"):
-        run_stage3(rdir)
-    if args.stage in ("stage4", "all"):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    if ccpath.resolve() == ocpath.resolve():
+        ap.error("Causal and offline caches must have different paths")
+
+    def figures():
+        from generate_figures import generate_all_figures
         generate_all_figures(rdir, figdir)
+
+    stages = {
+        "stage1": (run_stage1, (fdir, pdir, rdir, ccpath, ocpath)),
+        "stage2a": (run_stage2a, (ccpath, rdir)),
+        "stage2b": (run_stage2b, (ccpath, rdir)),
+        "stage2c_p1": (run_stage2c_part1, (ccpath, rdir)),
+        "stage2c_p2": (run_stage2c_part2, (ccpath, rdir)),
+        "stage2d": (run_stage2d_sensitivity, (fdir, rdir, ccpath, ocpath)),
+        "stage3": (run_stage3, (rdir,)),
+        "stage4": (figures, ()),
+    }
+    for name, (run, params) in stages.items():
+        if args.stage not in (name, "all"):
+            continue
+        print(f"Starting {name}", flush=True)
+        try:
+            run(*params)
+        finally:
+            gc.collect()
+            if torch.cuda.is_initialized():
+                print(f"{name} CUDA peak allocated {torch.cuda.max_memory_allocated() / 2**20:.1f} MiB", flush=True)
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+            sys.stdout.flush()
 
 
 if __name__ == "__main__":

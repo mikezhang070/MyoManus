@@ -1,6 +1,9 @@
-"""Physics-informed post-stroke hand digital twin."""
+"""MyoManus post-stroke hand digital twin."""
 
 __version__ = "1.0.0"
+
+# Stable artifact key for existing CSV and JSON consumers.
+MYOMANUS_KEY = "Hybrid_PINN_NMS"
 
 from .dataset_loader import (
     ANGLE_NAMES,

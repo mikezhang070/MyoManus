@@ -23,7 +23,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 import scipy.io as sio
-from scipy.signal import butter, filtfilt, group_delay, resample_poly, sosfilt
+from scipy.signal import butter, filtfilt, freqz, group_delay, resample_poly, sosfilt
 
 ANGLE_NAMES = [
     "ScapFlx", "ScapLatBend", "ScapRot", "ShoulderFlx", "ShoulderAdd", "ShoulderRot",
@@ -113,7 +113,10 @@ def emg_envelope_25hz(
     When `causal=False` (default): standard offline SENIAM zero-phase `filtfilt` + `resample_poly`.
     When `causal=True`: strictly causal online `sosfilt` + causal integer decimation (zero future lookahead!).
     """
-    raw = np.nan_to_num(np.asarray(raw_emg, dtype=float), nan=0.0)
+    if (not np.isfinite([fs_e, fs_out]).all() or fs_e <= 900 or not 0 < fs_out <= fs_e
+            or not np.isclose(fs_e / fs_out, round(fs_e / fs_out), rtol=0)):
+        raise ValueError("EMG needs Nyquist above 450 Hz and integer decimation")
+    raw = np.nan_to_num(np.asarray(raw_emg, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
     factor = max(1, int(round(fs_e / fs_out)))
     if causal:
         sos_bp = butter(4, [20.0 / (0.5 * fs_e), 450.0 / (0.5 * fs_e)], btype="band", output="sos")
@@ -121,8 +124,6 @@ def emg_envelope_25hz(
         env = np.zeros_like(raw)
         for c in range(raw.shape[0]):
             sig = raw[c]
-            if np.std(sig) < 1e-12:
-                continue
             # Strictly causal bandpass (removes DC naturally without using future mean!) -> rectify -> causal 6 Hz LP
             bp = sosfilt(sos_bp, sig)
             env[c] = np.maximum(sosfilt(sos_lp, np.abs(bp)), 0.0)
@@ -145,17 +146,23 @@ def compute_causal_filter_group_delay(
     fs_kin: float = 125.0,
 ) -> pd.DataFrame:
     """Compute exact group delay (ms) of the 4th-order 6 Hz causal Butterworth IIR low-pass filters."""
-    b_e, a_e = butter(4, 6.0 / (0.5 * fs_emg), btype="low")
-    b_k, a_k = butter(4, 6.0 / (0.5 * fs_kin), btype="low")
-    rows = []
-    for f in freqs_hz:
-        _, gd_e = group_delay((b_e, a_e), w=[float(f)], fs=fs_emg)
-        _, gd_k = group_delay((b_k, a_k), w=[float(f)], fs=fs_kin)
-        rows.append({
-            "freq_hz": float(f),
-            "emg_6hz_lp_group_delay_ms": float(gd_e[0] / fs_emg * 1000.0),
-            "kin_6hz_lp_group_delay_ms": float(gd_k[0] / fs_kin * 1000.0),
-        })
+    freqs = np.asarray(freqs_hz, dtype=float)
+    if (not np.isfinite([fs_emg, fs_kin]).all() or min(fs_emg, fs_kin) <= 12
+            or freqs.ndim != 1 or not freqs.size or not np.isfinite(freqs).all()
+            or np.any((freqs <= 0) | (freqs >= min(fs_emg, fs_kin) / 2))):
+        raise ValueError("Expected positive frequencies below both Nyquist limits and fs > 12 Hz")
+    rows = [{"freq_hz": f} for f in freqs]
+    for prefix, fs in (("emg", fs_emg), ("kin", fs_kin)):
+        # Section phases are continuous from DC to -pi for these low-pass biquads.
+        delay = np.zeros_like(freqs)
+        phase = np.zeros_like(freqs)
+        for section in butter(4, 6.0, fs=fs, output="sos"):
+            b, a = section[:3], section[3:]
+            delay += group_delay((b, a), w=freqs, fs=fs)[1]
+            phase += np.angle(freqz(b, a, worN=freqs, fs=fs)[1])
+        for i, row in enumerate(rows):
+            row[f"{prefix}_6hz_lp_group_delay_ms"] = delay[i] * 1000 / fs
+            row[f"{prefix}_6hz_lp_phase_delay_ms"] = -phase[i] * 1000 / (2 * np.pi * freqs[i])
     return pd.DataFrame(rows)
 
 
@@ -212,47 +219,60 @@ def load_subject_trials_raw(
 
     fs_k = float(getattr(s, "KinFreq", 125.0))
     fs_e = float(getattr(s, "EmgFreq", 1000.0))
-    envs = [emg_envelope_25hz(tk.EMG, fs_e=fs_e, fs_out=fs_out, causal=causal_emg) for tk in tasks]
-
+    if (not np.isfinite([fs_e, fs_k, fs_out]).all() or not 0 < fs_out <= min(fs_e, fs_k)
+            or any(not np.isclose(fs / fs_out, round(fs / fs_out), rtol=0) for fs in (fs_e, fs_k))):
+        raise ValueError("Integer decimation required for synchronized EMG and angle frames")
+    down_e, down_k = int(round(fs_e / fs_out)), int(round(fs_k / fs_out))
     trials: List[Dict] = []
-    for t_idx, (tk, env) in enumerate(zip(tasks, envs)):
-        A = np.asarray(tk.Angles, dtype=float).copy()
-        for ci, nm in enumerate(ANGLE_NAMES):
-            A[ci] = interp_1d(A[ci])
-            if side == "LX" and nm in LX_FLIP_CHANNELS:
-                A[ci] = -A[ci]
-
-        hand_125 = 0.25 * (A[15] + A[16] + A[17] + A[18])
-        down_k = max(1, int(round(fs_k / fs_out)))
+    for t_idx, tk in enumerate(tasks):
+        angles = np.asarray(tk.Angles, dtype=float)[15:19].copy()
+        for i in range(4):
+            if side == "LX" and ANGLE_NAMES[i + 15] in LX_FLIP_CHANNELS:
+                angles[i] *= -1
+        raw = np.asarray(tk.EMG)
+        n_min = min((angles.shape[1] + down_k - 1) // down_k, (raw.shape[1] + down_e - 1) // down_e)
         if causal_emg:
-            sos_k = butter(4, 6.0 / (0.5 * fs_k), btype="low", output="sos")
-            hand_ds = sosfilt(sos_k, hand_125)[::down_k]
+            env = emg_envelope_25hz(raw, fs_e=fs_e, fs_out=fs_out, causal=True)
+            # Forward fill only. Leading missing values use zero, like the IIR initial state.
+            for channel in angles:
+                idx = np.maximum.accumulate(np.where(np.isfinite(channel), np.arange(channel.size), -1))
+                channel[:] = np.where(idx >= 0, channel[idx], 0.0)
+            sos_k = butter(4, 6.0, fs=fs_k, output="sos")
+            hand_ds = sosfilt(sos_k, angles.mean(axis=0))[::down_k]
         else:
-            b_k, a_k = butter(4, 6.0 / (0.5 * fs_k), btype="low")
-            hand_ds = resample_poly(filtfilt(b_k, a_k, hand_125), up=1, down=down_k)
-
-        n_min = min(len(hand_ds), env.shape[1])
-        hand_ds = hand_ds[:n_min]
-        env_raw = env[:, :n_min]
+            b_k, a_k = butter(4, 6.0, fs=fs_k)
 
         starts = np.atleast_1d(tk.Events.Start).astype(int) - 1
         ends = np.atleast_1d(tk.Events.End).astype(int) - 1
-        for r_idx in range(min(len(starts), len(ends))):
+        if (len(starts) != len(ends) or np.any(ends < starts) or np.any(starts[1:] < ends[:-1])):
+            raise ValueError(f"Invalid or overlapping trial events in {sid}, task {t_idx}")
+        for r_idx in range(len(starts)):
             k0 = max(0, int(round(starts[r_idx] * fs_out / fs_k)))
             k1 = min(n_min, int(round(ends[r_idx] * fs_out / fs_k)))
             if k1 - k0 < 15:
                 continue
             if k1 - k0 > max_len:
                 k1 = k0 + max_len
+            if causal_emg:
+                u, theta = env[:, k0:k1], hand_ds[k0:k1]
+            else:
+                # Neither forward-backward filtering nor symmetric resampling may cross splits.
+                segment = angles[:, k0 * down_k:k1 * down_k]
+                hand = np.mean([interp_1d(ch) for ch in segment], axis=0)
+                theta = resample_poly(filtfilt(b_k, a_k, hand), up=1, down=down_k, padtype="line")
+                u = emg_envelope_25hz(raw[:, k0 * down_e:k1 * down_e], fs_e=fs_e, fs_out=fs_out, causal=False)
+            if len(theta) != k1 - k0 or u.shape != (12, k1 - k0):
+                raise ValueError(f"Invalid trial dimensions for {sid}, task {t_idx}, rep {r_idx}")
             trials.append({
+                "start_frame": k0,
                 "subject": sid if not use_nonpleg else f"{sid}_intact",
                 "group": group,
                 "is_stroke": is_stroke,
                 "L_CA": lca,
                 "task_idx": t_idx + 1,
                 "rep_idx": r_idx + 1,
-                "u12_raw": env_raw[:, k0:k1].T.astype(np.float32),
-                "theta": hand_ds[k0:k1].astype(np.float32),
+                "u12_raw": u.T.astype(np.float32),
+                "theta": theta.astype(np.float32),
             })
 
     meta = {"subject": sid if not use_nonpleg else f"{sid}_intact", "group": group, "L_CA": lca, "is_stroke": is_stroke}

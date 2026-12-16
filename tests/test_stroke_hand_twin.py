@@ -10,7 +10,9 @@ Verifies:
 """
 from __future__ import annotations
 
+import json
 import sys
+import pytest
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +26,11 @@ if str(ROOT) not in sys.path:
 from stroke_hand_twin.dataset_loader import compute_causal_filter_group_delay, emg_envelope_25hz, fit_apply_train_only_scaling
 from stroke_hand_twin.trait_state_observability import summarize_figshare_subject_level
 from stroke_hand_twin.causal_kinematic_decoder import (
+    ABLATION_SPECS,
+    MODEL_SPECS,
+    _replay_trace,
+    _velocity_lag_ms,
+    run_causal_to_zerophase_target_eval,
     assert_model_strictly_causal,
     benchmark_cpu_b1_streaming_latency,
     build_backbone,
@@ -232,7 +239,7 @@ def test_mismatch_sensitivity_and_slacking_invariants():
         assert np.allclose(mrg["T_ext_s_p4"], mrg["T_ext_s_cmp"])
 
 
-def test_decoder_in_loop_dose_matched_and_filter_group_delay():
+def test_decoder_in_loop_dose_matched_and_filter_group_delay(tmp_path, monkeypatch):
     """Verify Module 2->3 decoder-in-the-loop feedback, dose-matched 14-active-cycle micro-rests, and filter group delay."""
     gd_df = compute_causal_filter_group_delay()
     sub_gd = gd_df[gd_df["freq_hz"] <= 3.0]["emg_6hz_lp_group_delay_ms"]
@@ -243,21 +250,137 @@ def test_decoder_in_loop_dose_matched_and_filter_group_delay():
         for i in range(2)
     ]
     loro_syn = pd.DataFrame([
-        {"subject": p["subject"], "group": "Stroke_Paretic", "seed": 42, "model": "Hybrid_PINN_NMS", "rmse_deg": 4.8, "q90_err_deg": 8.0}
+        {"subject": p["subject"], "group": "Stroke_Paretic", "seed": 42, "model": "Hybrid_PINN_NMS", "rmse_deg": 4.8, "q90_err_deg": 8.0,
+         "replay_25hz_json": json.dumps([[[4.8, 9.0], [-4.8, 9.0]]])}
         for p in profiles
     ])
     loto_syn = pd.DataFrame([
-        {"subject": p["subject"], "held_task": 1, "seed": 42, "model": "Hybrid_PINN_NMS", "rmse_deg": 8.8, "q90_err_deg": 14.5}
+        {"subject": p["subject"], "held_task": 1, "seed": 42, "model": "Hybrid_PINN_NMS", "rmse_deg": 8.8, "q90_err_deg": 14.5,
+         "replay_25hz_json": json.dumps([[[8.8, 16.0], [-8.8, 16.0]]])}
         for p in profiles
     ])
     dil_df, dil_sum = run_decoder_in_loop_benchmark(profiles, loro_syn, loto_syn, seeds=(0,))
     assert len(dil_sum) == 5 and np.all(np.isfinite(dil_sum["TI_mean"]))
+    assert dil_df.decoder_updates.eq(2275).all()
+    assert dil_df.loc[dil_df.condition == "Ideal_Feedback", "injected_rmse_deg"].eq(0).all()
     assert np.all(dil_df["injected_rmse_deg"] >= 0.0)
+
+    for name, rmse, hw in (("Decoder_InLoop_LORO", 4.8, 9.0), ("Decoder_InLoop_LOTO_OOD", 8.8, 16.0)):
+        pair = dil_df[dil_df.condition.isin([name, name + "_PIGuard"])]
+        assert len(pair) == 2 * len(profiles)
+        assert set(pair.pi_guard) == {0, 1}
+        assert np.allclose(pair.injected_rmse_deg, rmse)
+        assert np.allclose(pair.pi_halfwidth_deg, hw)
+        assert pair.decoder_updates.eq(14 * 6.5 * 25).all()
+    for invalid in (loto_syn.iloc[:1], pd.concat([loto_syn, loto_syn]),
+                    loto_syn.drop(columns="replay_25hz_json"), loto_syn.assign(rmse_deg=np.nan)):
+        with pytest.raises(ValueError):
+            run_decoder_in_loop_benchmark(profiles, loro_syn, invalid, seeds=(0,))
 
     dose_df, dose_sum = run_dose_matched_microrest_benchmark(profiles, target_active_cycles=14, seeds=(0,))
     assert len(dose_sum) == 4
     dm_p4 = dose_df[dose_df["condition"] == "P4_FS_AAN_DoseMatched_14Act"]
     wo_r = dose_df[dose_df["condition"] == "Abl3_wo_MicroRest_14Act"]
     assert np.all(dm_p4["n_active_cycles"] == 14)
+    assert len(dm_p4) == len(wo_r) == len(profiles)
+    assert wo_r.n_active_cycles.eq(14).all() and wo_r.n_rest_cycles.eq(0).all()
+    assert (dose_df.n_active_cycles + dose_df.n_rest_cycles).equals(dose_df.total_cycles)
+    assert np.allclose(dose_df.session_duration_s, dose_df.total_cycles * 6.5)
+    assert np.allclose(dose_df.work_per_active_cycle_j * dose_df.n_active_cycles, dose_df.active_effort)
+    with pytest.raises(RuntimeError, match="active cycles"):
+        simulate_clinical_session(profiles[0], "P4_FS_AAN_Twin", target_active_cycles=14, max_cycles=1)
     assert float(dm_p4["peak_fatigue"].mean()) < float(wo_r["peak_fatigue"].mean())
     assert float(dm_p4["active_effort"].mean()) > float(wo_r["active_effort"].mean())
+
+    # Verify the real run schema reaches every S6 panel without producing print files.
+    from scripts import generate_figures as figures
+    import matplotlib.pyplot as plt
+
+    dil_df.assign(run_fingerprint="test").to_csv(tmp_path / "module3_decoder_in_loop_runs.csv", index=False)
+    dose_df.assign(run_fingerprint="test").to_csv(tmp_path / "module3_dose_matched_runs.csv", index=False)
+    rendered = []
+
+    def inspect_figure(fig, *args, **kwargs):
+        rendered.append([len(ax.patches) for ax in fig.axes])
+        plt.close(fig)
+
+    monkeypatch.setattr(figures, "_save", inspect_figure)
+    figures.plot_figS6_decoder_and_dose(tmp_path, tmp_path)
+    assert rendered == [[5, 10, 4, 4]]
+
+
+def test_loto_resume_part2_first(tmp_path, monkeypatch):
+    from stroke_hand_twin.layers import decoding
+    from stroke_hand_twin.layers.data import CACHE_VERSION
+
+    cache = tmp_path / "causal.pt"
+    torch.save({"version": CACHE_VERSION, "causal_emg": True,
+                "raw_data": {"ST01": [{"task_idx": 1}, {"task_idx": 2}]},
+                "meta": {"ST01": {"group": "Stroke_Paretic"}}}, cache)
+    calls = []
+
+    def fake_subset(raw, meta, model_names, seeds, device):
+        calls.append(tuple(model_names))
+        return pd.DataFrame([{"subject": sid, "held_task": trial["task_idx"], "seed": seed, "model": model,
+                              "rmse_deg": 1., "vel_r": 0.5, "q90_err_deg": 1., "cov90_pct": 90.}
+                             for sid, trials in raw.items() for trial in trials for seed in seeds for model in model_names])
+
+    monkeypatch.setattr(decoding, "run_loto_ood_subset", fake_subset)
+    decoding.run_stage2c_part2(cache, tmp_path)
+    merged = tmp_path / "module2_loto_ood_per_seed.csv"
+    assert not merged.exists()
+    decoding.run_stage2c_part2(cache, tmp_path)
+    assert len(calls) == 1
+    decoding.run_stage2c_part1(cache, tmp_path)
+    assert len(calls) == 2
+    result = pd.read_csv(merged)
+    assert len(result) == 2 * 3 * 7
+    assert set(result.model) == set(MODEL_SPECS)
+    assert result.run_fingerprint.nunique() == 1
+
+
+def test_ablation_factor_isolation_and_replay_sign():
+    assert len(ABLATION_SPECS) == 6
+    full = ABLATION_SPECS["Full_Hybrid_PINN_NMS"]
+    keep = ABLATION_SPECS["Abl_wo_PhysicsResidual_KeepFeats"]
+    assert keep == dict(full, hybrid=False)
+    direct = ABLATION_SPECS["Abl_wo_PhysicsCore_TCN"]
+    assert direct == dict(keep, phys_feats=False)
+    assert dict(direct, kind="neural") == MODEL_SPECS["Causal_TCN"]
+    trace = _replay_trace([{"theta": np.array([4., 7.])}], [np.array([5., 4.])], [np.array([2., 3.])])
+    assert np.allclose(json.loads(trace)[0], [[1, 3.29], [-3, 4.935]])
+
+
+def test_delay_and_blind_zero_phase_pairing(monkeypatch):
+    x = np.random.default_rng(18).standard_normal(60)
+    delayed = np.r_[0., 0., x[:-2]]
+    assert _velocity_lag_ms(delayed, x) == 80
+    assert _velocity_lag_ms(x, delayed) == -80
+    assert np.isnan(_velocity_lag_ms(x, np.zeros_like(x)))
+    delays = compute_causal_filter_group_delay((6.0,))
+    for channel in ("emg", "kin"):
+        assert np.isclose(delays[f"{channel}_6hz_lp_phase_delay_ms"].iloc[0], 1000 / 12)
+        # Fourth-order Butterworth has -pi phase at cutoff.
+        assert delays[f"{channel}_6hz_lp_group_delay_ms"].iloc[0] > 1000 / 12
+    with pytest.raises(ValueError):
+        compute_causal_filter_group_delay((0.,))
+
+    raw = [_synth_trial(r, r) for r in range(1, 5)]
+    off = [{**tr, "u12_raw": tr["u12_raw"] * 200, "theta": x} for tr in raw]
+    raw[-1]["theta"] = delayed
+    meta = {"HS_SYN": {"group": "Healthy"}}
+
+    def capture(data, metadata, eval_models, seeds, device, use_init_theta):
+        assert not use_init_theta
+        assert np.array_equal(data["HS_SYN"][-1]["u12_raw"], raw[-1]["u12_raw"])
+        assert np.array_equal(data["HS_SYN"][-1]["theta"], x)
+        return (pd.DataFrame({"subject": ["HS_SYN"] * 2, "model": eval_models, "empirical_lag_ms": [40, 0]}),
+                pd.DataFrame({"model": eval_models}))
+
+    monkeypatch.setattr("stroke_hand_twin.causal_kinematic_decoder._run_subset_loro", capture)
+    _, summary = run_causal_to_zerophase_target_eval({"HS_SYN": raw}, {"HS_SYN": off[::-1]}, meta)
+    assert summary.empirical_lag_ms.tolist() == [40, 0, 80]
+    assert np.isclose(summary.overall_rmse_deg.iloc[-1], np.sqrt(np.mean((delayed - x) ** 2)))
+    for bad in (off[:-1], off + off[:1], off[:-1] + [{**off[-1], "theta": x[:, None]}]):
+        with pytest.raises(ValueError):
+            run_causal_to_zerophase_target_eval({"HS_SYN": raw}, {"HS_SYN": bad}, meta)
