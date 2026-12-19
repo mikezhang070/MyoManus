@@ -3,7 +3,7 @@
   "perturb_pct": 0.3,
   "thresh_perturb_pct": 0.2,
   "P4_rank1_win_rate_pct": 0.0,
-  "mean_margin_over_runner_up": -0.04882147987475914,
-  "min_margin_over_runner_up": -0.064257625202643,
-  "min_unclipped_margin_over_runner_up": -0.064257625202643
+  "mean_margin_over_runner_up": -0.05687796984313756,
+  "min_margin_over_runner_up": -0.07524090614699475,
+  "min_unclipped_margin_over_runner_up": -0.07524090614699475
 }
