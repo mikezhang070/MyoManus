@@ -97,13 +97,13 @@ PROTO_NAME = {
     "P1_CPM": "Passive CPM", "P2_Fixed_EMG": "Fixed EMG", "P3_Standard_AAN": "Standard AAN",
     "P3_SafeSpeed_AAN": "Slow-speed AAN", "Abl3_wo_MicroRest": "w/o Micro-rest",
     "Abl1_wo_TraitDecouple": "Trait-corrupted observer (stress test)", "Abl2_wo_4D_TwinCalib": "w/o 4D calib.",
-    "Abl2_MatchedSpeed": "FS-AAN (fixed Pff/vth)", "P4_FS_AAN_Twin": "MyoManus FS-AAN",
+    "Abl2_MatchedSpeed": r"FS-AAN (fixed $P_{\rm ff}, v_{\rm ctrl}$)", "P4_FS_AAN_Twin": "MyoManus FS-AAN",
 }
 PROTO_TICK = {
     "P1_CPM": "Passive\nCPM", "P2_Fixed_EMG": "Fixed\nEMG", "P3_Standard_AAN": "Std.\nAAN",
     "P3_SafeSpeed_AAN": "Slow\nAAN", "Abl3_wo_MicroRest": "w/o\nRest",
     "Abl1_wo_TraitDecouple": "Trait\nstress", "Abl2_wo_4D_TwinCalib": "w/o\n4D",
-    "Abl2_MatchedSpeed": "Fixed\nPff/vth", "P4_FS_AAN_Twin": "FS-\nAAN",
+    "Abl2_MatchedSpeed": "Fixed\nPff/vctrl", "P4_FS_AAN_Twin": "FS-\nAAN",
 }
 PROTO_COL = {
     "P1_CPM": C["gray"], "P2_Fixed_EMG": C["gray_d"], "P3_Standard_AAN": C["gold"],
@@ -639,7 +639,7 @@ MODEL_TICK = {
 PROTO_CODE = {
     "P1_CPM": "CPM", "P2_Fixed_EMG": "Fixed EMG", "P3_Standard_AAN": "Std. AAN", "P3_SafeSpeed_AAN": "Slow AAN",
     "Abl3_wo_MicroRest": "w/o Rest", "Abl1_wo_TraitDecouple": "Trait stress", "Abl2_wo_4D_TwinCalib": "w/o 4D",
-    "Abl2_MatchedSpeed": "Fixed Pff/vth", "P4_FS_AAN_Twin": "FS-AAN",
+    "Abl2_MatchedSpeed": "Fixed Pff/vctrl", "P4_FS_AAN_Twin": "FS-AAN",
 }
 
 
@@ -761,6 +761,7 @@ def plot_fig5_biomarkers(res_dir: Path, fig_dir: Path) -> None:
     apply_bspc_print_style()
     bio = pd.read_csv(res_dir / "module2_4d_biomarkers.csv")
     cv = pd.read_csv(res_dir / "module2_4d_construct_validity.csv").set_index("biomarker")
+    mw_holm = holm([float(cv.loc[bm, "mannwhitney_p"]) for bm, _, _ in BIOMARKERS])
     groups = [("Healthy", "Healthy", C["blue"]), ("Stroke_Intact", "Intact", C["gray"]), ("Stroke_Paretic", "Paretic", C["orange"])]
 
     fig = plt.figure(figsize=(W_FULL, 5.2))
@@ -773,7 +774,7 @@ def plot_fig5_biomarkers(res_dir: Path, fig_dir: Path) -> None:
         draw_raincloud(ax, data, [0, 1, 2], [c for _, _, c in groups], width=0.30, seed=40 + j, s=8.0)
         lo = min(d.min() for d in data); hi = max(d.max() for d in data); span = hi - lo
         ax.set_ylim(lo - 0.08 * span, hi + 0.42 * span)
-        sig_bracket(ax, 0, 2, hi + 0.08 * span, 0.04 * span, rf"$|\delta|$ = {abs(r['cliffs_delta']):.2f} {p_stars(r['mannwhitney_p'])}")
+        sig_bracket(ax, 0, 2, hi + 0.08 * span, 0.04 * span, rf"$|\delta|$ = {abs(r['cliffs_delta']):.2f} {p_stars(mw_holm[j])}")
         ax.text(0.03, 0.97, f"ICC: H {r['split_half_ICC1_healthy']:.2f}, S {r['split_half_ICC1_stroke']:.2f}",
                 transform=ax.transAxes, ha="left", va="top", fontsize=FS - 0.8)
         ax.set_xticks([0, 1, 2]); ax.set_xticklabels([n for _, n, _ in groups])
@@ -793,8 +794,8 @@ def plot_fig5_biomarkers(res_dir: Path, fig_dir: Path) -> None:
                 transform=ax.transAxes, ha="left", va="top", fontsize=FS - 0.5, linespacing=1.18)
         yl = ax.get_ylim(); ax.set_ylim(yl[0], yl[1] + 0.36 * (yl[1] - yl[0]))
         ax.set_xticks([3, 4, 5, 6]); ax.set_xlim(2.5, 6.5)
-        ax.set_xlabel("L-CA score"); ax.set_ylabel(sym)
-        sublabel(ax, f"({'efgh'[j]}) {sym} vs. L-CA (N = {bio[bio.group.isin(['Healthy', 'Stroke_Paretic'])].subject.nunique()})")
+        ax.set_xlabel(r"$L_{\rm CA}$ score"); ax.set_ylabel(sym)
+        sublabel(ax, rf"({'efgh'[j]}) {sym} vs. $L_{{\rm CA}}$ (N = {bio[bio.group.isin(['Healthy', 'Stroke_Paretic'])].subject.nunique()})")
     n = bio.groupby("group").size()
     _fig_legend(fig, 0.92, [Line2D([0], [0], marker="o", ls="none", markerfacecolor=C["blue"], markeredgecolor=C["k"], markeredgewidth=0.4, ms=4.5, label=f"Healthy (N = {n['Healthy']})"),
                             Line2D([0], [0], marker="o", ls="none", markerfacecolor=C["gray"], markeredgecolor=C["k"], markeredgewidth=0.4, ms=4.5, label=f"Stroke, intact side (N = {n['Stroke_Intact']})"),
@@ -836,7 +837,7 @@ def plot_fig6_phenotype(res_dir: Path, fig_dir: Path) -> None:
         ax.text(np.deg2rad(45), rv, f"{rv:.1f}", fontsize=FS_TICK - 0.5, color=C["gray_d"], ha="left", va="bottom")
     ax.grid(color="#BFBFBF", lw=0.4, ls="--"); ax.spines["polar"].set_linewidth(0.6)
     _legend(ax, loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=2, fontsize=FS_LEG - 0.5, columnspacing=0.8)
-    sublabel(ax, "(a) Normalised 4D impairment profile")
+    sublabel(ax, "(a) Normalized 4D impairment profile")
 
     ax = fig.add_subplot(gs[0, 1])
     zc = ["z_weakness", "z_coactivation", "z_spasticity", "z_stiffness"]
@@ -847,7 +848,7 @@ def plot_fig6_phenotype(res_dir: Path, fig_dir: Path) -> None:
         for j in range(Z.shape[1]):
             ax.text(j, i, f"{Z[i, j]:+.1f}", ha="center", va="center", fontsize=FS_TICK, color="white" if abs(Z[i, j]) > 0.6 * zl else C["k"])
     ax.set_xticks(range(4)); ax.set_xticklabels(["Weak.", "Co-act.", "Spast.", "Stiff."])
-    ax.set_yticks(range(len(So))); ax.set_yticklabels([f"{r.subject} (L-CA {int(r.L_CA)})" for r in So.itertuples()])
+    ax.set_yticks(range(len(So))); ax.set_yticklabels([rf"{r.subject} ($L_{{\rm CA}}$ {int(r.L_CA)})" for r in So.itertuples()])
     ax.tick_params(top=False, right=False, length=0); ax.grid(False)
     sublabel(ax, "(b) Continuous stroke z-score profiles vs. healthy")
     cb = fig.colorbar(im, ax=ax, fraction=0.05, pad=0.05, ticks=np.arange(-zl, zl + 0.1, 2))
@@ -1000,9 +1001,9 @@ def plot_fig10_robustness(res_dir: Path, fig_dir: Path) -> None:
             n_bet = int(a2["n_profiles_P4_better"])
             ax.annotate("", xy=(4.22, p4), xytext=(4.22, a2_ti),
                         arrowprops=dict(arrowstyle="<|-|>", color=C["k"], lw=0.6, mutation_scale=6, shrinkA=0, shrinkB=0))
-            ax.text(4.30, 0.5 * (p4 + a2_ti), f"{p4 - a2_ti:+.1f}\n({n_bet}/{mis.subject.nunique()})",
+            ax.text(4.28, 55.5, f"{p4 - a2_ti:+.1f}\n({n_bet}/{mis.subject.nunique()})",
                     ha="left", va="center", fontsize=FS - 0.8)
-            ax.set_xlim(-0.3, 5.15)
+            ax.set_xlim(-0.3, 5.45)
         else:
             ax.set_xlim(-0.3, 4.3)
         if met == "peak_spast_Nm":
@@ -1159,6 +1160,7 @@ def plot_figS4_loto_task_shift(res_dir: Path, fig_dir: Path) -> None:
     df = df[df["model"].isin(["Causal_TCN", MYOMANUS_KEY])].copy()
     subj_mean = df.groupby(["model", "held_task", "subject"], as_index=False)[["rmse_deg", "cov90_pct"]].mean()
     tasks = sorted(subj_mean['held_task'].unique())
+    task_codes = {1: "BA", 2: "BC", 3: "HH", 4: "HM", 5: "PS", 6: "SC"}
     x = np.arange(len(tasks))
     w = 0.34
 
@@ -1178,7 +1180,7 @@ def plot_figS4_loto_task_shift(res_dir: Path, fig_dir: Path) -> None:
                 error_kw={"lw": 0.65, "ecolor": C["k"], "capsize": 2.0}, label=lab, zorder=3)
 
     ax1.set_xticks(x)
-    ax1.set_xticklabels([f"Task {t}" for t in tasks])
+    ax1.set_xticklabels([f"Task {t}\n({task_codes[int(t)]})" for t in tasks])
     ax1.set_ylabel("Unseen-task LOTO RMSE (deg)")
     ax1.set_ylim(bottom=0)
     ax1.margins(y=0.25)
@@ -1187,7 +1189,7 @@ def plot_figS4_loto_task_shift(res_dir: Path, fig_dir: Path) -> None:
 
     ax2.axhline(90.0, color=C["green_d"], ls="--", lw=0.9, zorder=4, label="90% target")
     ax2.set_xticks(x)
-    ax2.set_xticklabels([f"Task {t}" for t in tasks])
+    ax2.set_xticklabels([f"Task {t}\n({task_codes[int(t)]})" for t in tasks])
     ax2.set_ylabel("Empirical 90% PI coverage (%)")
     ax2.set_ylim(0, 118)
     _legend(ax2, loc="lower left", fontsize=FS_LEG - 0.5)
@@ -1201,7 +1203,7 @@ def plot_figS5_single_factor_decomp(res_dir: Path, fig_dir: Path) -> None:
     subj = df.groupby(["protocol", "subject"], as_index=False)[["TI", "sparc"]].mean()
 
     proto_order = ["Abl2_wo_4D_TwinCalib", "Abl2_MatchedSpeed", "Abl2_OnlyPopPff", "Abl2_OnlyPopVth", "P4_FS_AAN_Twin"]
-    proto_lbl = ["w/o 4D\ncalib.", "Fixed\nPff/vth", r"Pop. $P_{\rm ff}$" + "\n(62 kPa)", r"Pop. $v_{\rm th}$" + "\n(28°/s)", "MyoManus\nFS-AAN"]
+    proto_lbl = ["w/o 4D\ncalib.", "Fixed\nPff/vctrl", r"Pop. $P_{\rm ff}$" + "\n(62 kPa)", r"Pop. $v_{\rm ctrl}$" + "\n(28°/s)", "MyoManus\nFS-AAN"]
     proto_col = [C["blue"], C["cyan"], C["purple"], C["orange"], C["prop"]]
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(W_FULL, 2.95), gridspec_kw={"wspace": 0.27})
@@ -1227,7 +1229,7 @@ def plot_figS5_single_factor_decomp(res_dir: Path, fig_dir: Path) -> None:
     xs = np.arange(len(subjects))
     for p, col, mk, lab in (
         ("P4_FS_AAN_Twin", C["prop"], "o", "MyoManus FS-AAN"),
-        ("Abl2_MatchedSpeed", C["cyan"], "s", "Fixed Pff/vth"),
+        ("Abl2_MatchedSpeed", C["cyan"], "s", "Fixed Pff/vctrl"),
         ("Abl2_OnlyPopPff", C["purple"], "^", r"Pop. $P_{\rm ff}$ = 62 kPa"),
     ):
         s_map = subj[subj["protocol"] == p].set_index("subject")["sparc"]
@@ -1326,7 +1328,7 @@ def plot_figS6_decoder_and_dose(res_dir: Path, fig_dir: Path) -> None:
         ("Abl3_wo_MicroRest_14Act", "w/o Rest\n(14 act.)", C["purple"]),
         ("P4_FS_AAN_FixedTime_14Tot", "FS-AAN\n(14 total)", C["cyan"]),
         ("P4_FS_AAN_DoseMatched_14Act", "FS-AAN\n(14 act.)", C["prop"]),
-        ("Abl2_MatchedSpeed_DoseMatched_14Act", "Fixed Pff/vth\n(14 act.)", C["green"]),
+        ("Abl2_MatchedSpeed_DoseMatched_14Act", "Fixed Pff/vctrl\n(14 act.)", C["green"]),
     ]
     dose = paired(dose_raw, dose_order)
     xs = np.arange(len(dose_order))

@@ -1,4 +1,6 @@
-# Verified Benchmark Results Report (Google Colab Tesla T4 GPU)
+# Verified Benchmark Results Report (Historical Archive — Pre-Major-Revision Snapshot)
+
+> **ARCHIVED SNAPSHOT NOTICE**: This report reflects an earlier 13 Dec 2026 run snapshot (e.g., older RMSE 4.79° / TI 68.26 / legacy `L-CA` and `v_th` notation, and an obsolete reference to `protocols_simulator.py`, now `exoglove_control_sim.py`). For the authoritative current benchmark metrics, exact statistical tests, and revised figures, refer to the current CSV/JSON files in `results/`, `README.md`, and the submitted manuscript package.
 
 > **Repository**: this local layered package. The earlier private GitHub tree `bspc-stroke-hand-digital-twin` was not updated by this run.  
 > **Target Journal**: *Biomedical Signal Processing and Control* (Elsevier, 190 mm / 90 mm artwork standard)  

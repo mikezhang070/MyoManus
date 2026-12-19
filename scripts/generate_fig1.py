@@ -66,17 +66,19 @@ def main():
     label(197,294,"ODE Identification",8,BLACK,True)
     for i,s in enumerate([r"$I_{\rm eff}\ddot{\theta}=g_{\rm f}a_{\rm flx}-g_{\rm e}a_{\rm ext}+c_{\rm coact}a_{\rm ext}a_{\rm flx}$",
                           r"$+\ \gamma\max(0,-\dot{\theta}-v_{\rm ode})$",
-                          r"$-\ K(\theta-\theta_0)-b\dot{\theta}+c_0$","Reps 1–3 · convex bounded LSQ"]):
+                          r"$-\ K(\theta-\theta_0)-b\dot{\theta}+c_0$","7-param convex LSQ · Decoder fit: Reps 1–2"]):
         label(197,323+i*26,s,7.15,limit=324)
-    card(30,449,335,114,r"4D Surrogate Profile $\hat{\psi}_i$",
-         [r"$(\alpha_{\rm ext},\beta_{\rm coact},\gamma_{\rm spast},K_{\rm pass})$","Within-group ICC = 0.88–0.97"],RED,"#f5e9e7")
+    card(30,449,335,134,r"4D Surrogate Profile $\hat{\psi}_i$",
+         [r"$(\alpha_{\rm ext},\beta_{\rm coact},\gamma_{\rm spast},K_{\rm pass})$",
+          "Reps 1–3 features (+ ODE K)", "Within-group ICC = 0.88–0.97"],RED,"#f5e9e7")
     box(30,596,335,145)
     label(197,617,"Causal TCN & Conformal PI",7.9,BLACK,True)
     label(197,649,r"$\hat{\theta}=\hat{\theta}_{\rm phys}+\Delta\hat{\theta}_{\rm TCN}$")
     label(197,680,"Empirical 90% PI: 88.4% (Rep-3 cal.)",limit=320)
     label(197,713,"Hold-out 4.78° · 3.6 ms/step CPU",limit=320)
-    arrow([(198,418),(198,449)])
-    arrow([(198,563),(198,596)],"#888")
+    arrow([(194,211),(387,211),(387,473),(365,473)])
+    arrow([(198,418),(198,449)],"#666","--")
+    label(211,433.5,"+K (Reps 1–3)",6.7,"#666",align="left")
     arrow([(30,348),(21,348),(21,668),(30,668)],"#888")
     panel(429,222,516,535,"Hand–Glove Twin · In-Silico Plant (N = 10)",dash=True)
     arrow([(365,506),(429,506)])
